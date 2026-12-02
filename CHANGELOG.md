@@ -6,6 +6,17 @@ entry here.
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS the daemon's runtime directory (its socket, `endpoint.json`, `tools.json` and `pid`) moves from the
+  per-user temporary directory to `~/.local/state/kelmo/<id>`. macOS deletes files left untouched there for
+  about three days, and the daemon writes `endpoint.json` and `tools.json` only when it starts. A daemon that
+  had run that long lost its HTTP endpoint until it was restarted: Claude Code got `401` from the MCP server,
+  and Codex's `mcp-stdio` bridge failed to connect. `XDG_RUNTIME_DIR`, when set, now names the base on every
+  system, not only on Linux. Linux without it is unchanged. An existing install keeps the directory its setup
+  recorded until `kelmo setup` runs again, which writes the new one into the daemon options, the MCP header
+  helper and the hooks.
+
 ## [0.3.2] - 2026-11-19
 
 ### Added

@@ -23,7 +23,7 @@ class InstalledCliTests(unittest.TestCase):
         self.root = Path(self.temporary.name).resolve()
         (self.root / '.gitconfig').write_text('[user]\nname = Test User\nemail = test@example.invalid\n')
         self.env = {'HOME': str(self.root), 'PATH': '/usr/bin:/bin', 'TMPDIR': str(self.root),
-                    'GIT_CONFIG_NOSYSTEM': '1'}
+                    'XDG_RUNTIME_DIR': str(self.root), 'GIT_CONFIG_NOSYSTEM': '1'}
 
     def run_cli(self, *args, content=None, pass_fds=()):
         return subprocess.run([str(LAUNCHER), *map(str, args)], input=content,

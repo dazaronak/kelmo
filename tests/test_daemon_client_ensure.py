@@ -1,8 +1,9 @@
 """`daemon_client.ensure` refuses a running plain daemon when the caller needs a server profile.
 
 The daemon is a real `kelmod serve` on a fresh synthetic vault, started from `spec.build` with no server profile.
-Its socket is the one `daemon_client.socket_path` derives, so `ensure` meets it on the CLI's own path. TMPDIR is
-pointed at a short private directory for this test only, because a Unix socket path must stay under about 104 bytes.
+Its socket is the one `daemon_client.socket_path` derives, so `ensure` meets it on the CLI's own path.
+XDG_RUNTIME_DIR is pointed at a short private directory for this test only, because a Unix socket path must stay
+under about 104 bytes.
 """
 
 import json
@@ -49,8 +50,7 @@ def plain_daemon(tmp_path, monkeypatch):
     for key, value in GIT_IDENTITY.items():
         monkeypatch.setenv(key, value)
     short = Path(tempfile.mkdtemp(prefix='kelmo-ens-', dir='/tmp'))
-    monkeypatch.setenv('TMPDIR', str(short))
-    monkeypatch.delenv('XDG_RUNTIME_DIR', raising=False)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(short))
     root = tmp_path / 'vault'
     Service.initialize(root, 'synthetic', project='fixture')
     runtime = daemon_client.runtime_dir(root)

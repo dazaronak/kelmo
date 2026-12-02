@@ -2,7 +2,8 @@
 
 When no daemon runs for the root, `ensure` starts `kelmod serve --ephemeral`, which ends by itself once no
 client has been connected for a short while. The runtime directory is derived exactly as kelmod derives it
-(kelmo-runtime/src/ipc.rs): `$TMPDIR/kelmo/<first 4 bytes of sha256(realpath)>` (`$XDG_RUNTIME_DIR` on Linux).
+(kelmo-runtime/src/ipc.rs): `<base>/kelmo/<first 4 bytes of sha256(realpath)>`, where the base is
+`$XDG_RUNTIME_DIR`, else `$HOME/.local/state` on macOS, else `$TMPDIR`, else `/tmp`.
 """
 import hashlib
 import json
@@ -24,11 +25,21 @@ START_SECONDS = 15.0
 RECONNECT_SECONDS = START_SECONDS
 
 
+def runtime_base(environ, platform):
+    """The directory the runtime directories live under. On macOS the per-user `$TMPDIR` loses files left
+    untouched for about three days, and kelmod writes `endpoint.json` and `tools.json` only when it starts, so a
+    daemon that runs longer would lose its HTTP endpoint there; macOS takes the home directory instead."""
+    if environ.get('XDG_RUNTIME_DIR'):
+        return Path(environ['XDG_RUNTIME_DIR'])
+    if platform == 'darwin' and environ.get('HOME'):
+        return Path(environ['HOME']) / '.local' / 'state'
+    return Path(environ.get('TMPDIR') or '/tmp')
+
+
 def runtime_dir(root):
     real = os.path.realpath(root)
-    base = os.environ.get('XDG_RUNTIME_DIR') if sys.platform.startswith('linux') else None
-    base = base or os.environ.get('TMPDIR') or '/tmp'
-    return Path(base) / 'kelmo' / hashlib.sha256(os.fsencode(real)).hexdigest()[:8]
+    base = runtime_base(os.environ, sys.platform)
+    return base / 'kelmo' / hashlib.sha256(os.fsencode(real)).hexdigest()[:8]
 
 
 def socket_path(root):

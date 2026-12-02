@@ -26,8 +26,10 @@ VARIABLES = {
     'GIT_AUTHOR_EMAIL': ('core-spec', 3, 'Git identity of wiki publications, passed to the state core'),
     'SSH_ORIGINAL_COMMAND': ('cli', None, 'read by the ssh gate; `kelmod attach` reads it in phase 7'),
     'VAULT_ROOT': ('cli', None, 'default vault of the standalone wiki policy script'),
-    'XDG_RUNTIME_DIR': ('cli', None, 'base of the daemon socket directory on Linux, as kelmod derives it'),
-    'TMPDIR': ('cli', None, 'base of the daemon socket directory elsewhere, as kelmod derives it'),
+    'XDG_RUNTIME_DIR': ('cli', None, 'base of the daemon socket directory when set, as kelmod derives it'),
+    'HOME': ('cli', None, 'on macOS the daemon socket directory lives under its .local/state, as kelmod derives '
+                          'it'),
+    'TMPDIR': ('cli', None, 'base of the daemon socket directory on other systems, as kelmod derives it'),
 }
 
 # Reads whose variable name is computed. Each resolves to listed names.
