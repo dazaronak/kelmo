@@ -537,7 +537,7 @@ def build_parser(version):
     core_run.add_argument('core_args', nargs=argparse.REMAINDER)
     core_spec = command('core-spec', 'Print the kelmod specification of the selected vault as JSON.')
     server_profile(core_spec)
-    core_spec.add_argument('--runtime-dir', type=Path, help='Socket directory (default under TMPDIR)')
+    core_spec.add_argument('--runtime-dir', type=Path, help='Socket directory (default: XDG_RUNTIME_DIR, on macOS ~/.local/state, else TMPDIR)')
     core_spec.add_argument('--readers', type=int, default=4, help='Reader threads of the state core')
     core_spec.add_argument('--worker-config', type=Path, help='Executor configuration of the worker job')
     core_spec.add_argument('--no-schedule', action='store_true', help='Run jobs only on request')

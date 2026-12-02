@@ -33,15 +33,14 @@ GIT_IDENTITY = {
 
 @pytest.fixture
 def vault(tmp_path, monkeypatch):
-    """An initialized synthetic vault. TMPDIR is a short directory, so the runtime directory and its socket path
-    stay under the Unix socket length limit."""
+    """An initialized synthetic vault. XDG_RUNTIME_DIR is a short directory, so the runtime directory and its
+    socket path stay under the Unix socket length limit."""
     if not KELMOD.is_file():
         pytest.fail(f'kelmod is missing at {KELMOD}: build it with tools/build_kelmod.sh', pytrace=False)
     for key, value in GIT_IDENTITY.items():
         monkeypatch.setenv(key, value)
     short = Path(tempfile.mkdtemp(prefix='kh', dir='/tmp'))
-    monkeypatch.setenv('TMPDIR', str(short))
-    monkeypatch.delenv('XDG_RUNTIME_DIR', raising=False)
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(short))
     root = tmp_path / 'vault'
     Service.initialize(root, 'synthetic', project='fixture')
     yield root
