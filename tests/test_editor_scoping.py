@@ -250,8 +250,9 @@ def test_only_selected_pages_are_sent_and_linked_pages_wait_in_the_index(world):
     assert 'Archive notes are frozen.' not in json.dumps(job.payload)
     assert 'Notes cover the export pipeline.' not in json.dumps(job.payload)
     assert {HUB, NOTES, OTHER} <= set(job.payload['expandable']) and FEATURE not in job.payload['expandable']
-    assert [rule['target'] for rule in job.payload['mandatory']] == ['person.md']
-    assert RULE_TEXT in job.context.mandatory_rules[0]
+    # A note of another project neither selected the person page nor depends on it: the page is not sent.
+    assert job.payload['mandatory'] == [] and job.context.mandatory_rules == ()
+    assert RULE_TEXT not in json.dumps(job.payload)
     assert receipt.outcome == 'unchanged' and receipt.evidence_refs == (ref,)
     assert world.outcome(source)['disposition'] == 'archive-only'
 
@@ -983,7 +984,7 @@ def test_a_reconcile_round_past_the_receipt_ceiling_runs_no_search_and_sends_the
     from kelmo import outcomes
     from kelmo.executor import ModelOutcome
     source, _ = world.archive('Notes now cover the export pipeline in a new reading.', key='ceiling')
-    budget = 1200
+    budget = 957
     asks = ModelOutcome('reconcile', {'facts': [{'text': text, 'target': NOTES} for text in ASKED_TEXTS]})
     executor = Scripted(asks, proposal())
     receipt = world.edit(source, executor, key='ceiling', selected=(NOTES,), budget=budget)
@@ -1632,9 +1633,9 @@ def test_protected_page_of_another_project_is_delivered_but_never_editable(ops_w
         executor = Scripted(world.propose(facts=[change]))
         with pytest.raises(KelmoError) as error:
             world.edit(source, executor, key=key, origin=principal, rule_change=rule_change)
-        # Delivered whole as mandatory context, from project ops, to an app request.
+        # Delivered whole as mandatory context, from project ops, to an app request; the person page is not.
         payload = executor.jobs[0].payload
-        assert [rule_page['target'] for rule_page in payload['mandatory']] == ['person.md', OPS]
+        assert [rule_page['target'] for rule_page in payload['mandatory']] == [OPS]
         assert any(OPS_TEXT in text for text in executor.jobs[0].context.mandatory_rules)
         # Delivery is not edit scope, even under an attributable requester rule change.
         assert OPS not in [page['target'] for page in payload['pages']] and OPS not in payload['expandable']

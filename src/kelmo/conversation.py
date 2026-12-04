@@ -12,7 +12,8 @@ import hashlib
 UPDATE_NOTE = ('Only the payload keys below changed since your last answer. Apply them to the payload you already '
                'hold: "changed" replaces the value of a key, "appended" adds items to the end of that key\'s list, '
                'and "removed" deletes a key. Every other key keeps its earlier value. Answer under the same '
-               'instructions and output schema as before.')
+               'instructions and output schema as before. The writing rule still holds: every claim of each '
+               'source, with its exact numbers, names, paths, ids and quoted words, stays in your items.')
 
 
 def key(*parts):

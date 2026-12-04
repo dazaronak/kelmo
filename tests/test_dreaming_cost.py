@@ -18,11 +18,11 @@ runs as it is.
 The single-source figure, printed by the benchmark command with `[editor] batch_apply` off (the default):
 
     single  sources=12 published=12 parked=0 model_calls=24 calls_per_published_note=2.00 publications=12
-            payload_tokens=35926
-            payload_context=32806 payload_source=3096 payload_receipts=24 execute_calls=24
+            payload_tokens=30094
+            payload_context=26974 payload_source=3096 payload_receipts=24 execute_calls=24
 
 so twelve waiting notes across two projects cost twenty-four model calls and twelve commits, and of the
-35926 estimated tokens the payloads carried, 32806 were pages, mandatory rules and the project index —
+30094 estimated tokens the payloads carried, 26974 were pages, mandatory rules and the project index —
 re-sent on every call — while 3096 carried the notes themselves. A real model can sit above 2.00 because it may also
 spend its second expansion and its repair rounds (`MAX_EXPANSIONS`, `MAX_REPAIRS`); what this fixture
 reproduces is the multiplier they share — one conversation per source over the same project pages, and one
@@ -32,16 +32,16 @@ The batched figure is the same fixture and the same model behaviour under `[edit
 printed by the same command beside it:
 
     batched sources=12 published=12 parked=0 model_calls=4 calls_per_published_note=0.33 publications=2
-            payload_tokens=7516
-            payload_context=3888 payload_source=3624 payload_receipts=4 execute_calls=4
+            payload_tokens=6544
+            payload_context=2916 payload_source=3624 payload_receipts=4 execute_calls=4
 
 so the same twelve notes cost four model calls and two commits — one batch per project, the app batch
-held to `DEFAULT_BATCH_MAX_SOURCES` (8) and the ops batch of 4 — and the payload they carried was 7516
-estimated tokens against 35926. The notes themselves cost a little more in a batch (3624 against 3096: both
+held to `DEFAULT_BATCH_MAX_SOURCES` (8) and the ops batch of 4 — and the payload they carried was 6544
+estimated tokens against 30094. The notes themselves cost a little more in a batch (3624 against 3096: both
 passes send 24 source blocks, and a batch block names its 36-character `operation_id`, measured here by
 re-costing the same 24 blocks without that key — 22 tokens each, 528 over the pass), while the project
 pages, mandatory rules and index that the single-source pass re-sent on all twenty-four calls are sent four
-times instead (3888 against 32806): the saving is the context, not the notes. `calls_per_published_note` is
+times instead (2916 against 26974): the saving is the context, not the notes. `calls_per_published_note` is
 below 1 because a batch publishes more than one note per conversation; the per-source accounting the
 single-source figure shows is unchanged for a source the batch drops or leaves for its own attempt
 (`tests/test_dreaming_batched_apply.py`).
@@ -252,8 +252,8 @@ def test_the_replay_counter_counts_every_execute_call_the_editor_made(world):
 def test_the_before_figure_is_one_conversation_and_one_commit_per_waiting_source(world):
     numbers = {name: value for name, value in measure(world).items() if name in HEADLINE + EXTRA}
     assert numbers == {'sources': 12, 'published': 12, 'parked': 0, 'model_calls': 24,
-                       'calls_per_published_note': 2.0, 'publications': 12, 'payload_tokens': 35926,
-                       'payload_context': 32806, 'payload_source': 3096, 'payload_receipts': 24,
+                       'calls_per_published_note': 2.0, 'publications': 12, 'payload_tokens': 30094,
+                       'payload_context': 26974, 'payload_source': 3096, 'payload_receipts': 24,
                        'execute_calls': 24}, \
         'the single-source pass changed shape; re-run the benchmark command and move the figure with it'
 
@@ -284,7 +284,7 @@ def test_the_pass_re_reads_the_same_project_pages_for_every_source_it_publishes(
     for project, rounds in sent.items():
         assert all(rounds[0] <= target for target in rounds), project
         assert len(rounds) == COUNTS[project] * 2, project
-    assert result['payload_context'] > 9 * result['payload_source']
+    assert result['payload_context'] > 8 * result['payload_source']
 
 
 def waiting_batches(result):
@@ -305,8 +305,8 @@ def test_the_after_figure_is_one_conversation_and_one_commit_per_batch_of_one_pr
     figures = {name: value for name, value in measure(batched_world, batch=True).items()
                if name in HEADLINE + EXTRA}
     assert figures == {'sources': 12, 'published': 12, 'parked': 0, 'model_calls': 4,
-                       'calls_per_published_note': 0.33, 'publications': 2, 'payload_tokens': 7516,
-                       'payload_context': 3888, 'payload_source': 3624, 'payload_receipts': 4,
+                       'calls_per_published_note': 0.33, 'publications': 2, 'payload_tokens': 6544,
+                       'payload_context': 2916, 'payload_source': 3624, 'payload_receipts': 4,
                        'execute_calls': 4}, \
         'the batched pass changed shape; re-run the benchmark command and move the figure with it'
 

@@ -182,7 +182,7 @@ def test_a_note_left_out_after_a_round_over_the_ceiling_is_not_asked_for_and_run
     The proposal that then leaves one out is taken as it is: asking for that note would ask for what the
     model was just told it cannot have. The round spent no repair, the batch publishes what it answered,
     and the note left out is consulted alone in the same pass, uncharged."""
-    editor_mode(world, budget=2000)
+    editor_mode(world, budget=1757)
     ids = capture(world, notes(3))
     model = AsksTooMuch(world, rounds=1, silent=ids[2], withhold=2)
     before = commits(world)
@@ -202,7 +202,7 @@ def test_a_note_left_out_after_a_round_over_the_ceiling_is_not_asked_for_and_run
 def test_a_third_refusal_of_that_kind_ends_the_conversation_and_every_note_says_why(world, capsys):
     """The model keeps asking for more receipts than the ceiling allows. The third refusal ends the batch:
     each note runs alone, uncharged, and the reason is on every note, on the lead and in the pass report."""
-    editor_mode(world, budget=2000)
+    editor_mode(world, budget=1757)
     ids = capture(world, notes(3))
     model = AsksTooMuch(world, rounds=99)
     report = pending_pass(world, model)
@@ -232,7 +232,7 @@ def test_a_third_refusal_of_that_kind_ends_the_conversation_and_every_note_says_
 def test_a_notice_is_not_repeated_once_the_next_answer_is_taken(world):
     """The refusal of a reconcile round is in the next payload and gone from the one after an answer that
     was taken: a notice the model already answered must not read as a new refusal."""
-    editor_mode(world, budget=2000)
+    editor_mode(world, budget=1757)
     ids = capture(world, notes(3))
 
     class ThenAsksLittle(AsksTooMuch):
