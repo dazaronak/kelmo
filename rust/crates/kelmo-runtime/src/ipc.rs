@@ -33,17 +33,22 @@ pub fn runtime_dir(root: &Path) -> std::io::Result<PathBuf> {
 /// per-user `$TMPDIR` loses files left untouched for about three days, and the daemon writes `endpoint.json`
 /// and `tools.json` only when it starts, so a daemon that runs longer would lose its HTTP endpoint there.
 /// `daemon_client.runtime_base` in the Python package makes the same choice.
-fn runtime_base(xdg: Option<OsString>, home: Option<OsString>, tmpdir: Option<OsString>, macos: bool) -> PathBuf {
+fn runtime_base(
+    xdg: Option<OsString>,
+    home: Option<OsString>,
+    tmpdir: Option<OsString>,
+    macos: bool,
+) -> PathBuf {
     let set = |value: Option<OsString>| value.filter(|value| !value.is_empty());
     if let Some(xdg) = set(xdg) {
         return PathBuf::from(xdg);
     }
-    if macos {
-        if let Some(home) = set(home) {
-            return PathBuf::from(home).join(".local").join("state");
-        }
+    if macos && let Some(home) = set(home) {
+        return PathBuf::from(home).join(".local").join("state");
     }
-    set(tmpdir).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/tmp"))
+    set(tmpdir)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 /// Refuses a runtime directory another user could have planted or can write into: it must be a real
@@ -136,7 +141,12 @@ mod tests {
     #[test]
     fn xdg_runtime_dir_wins_on_every_system() {
         for macos in [true, false] {
-            let base = runtime_base(value("/run/user/501"), value("/Users/a"), value("/var/tmp"), macos);
+            let base = runtime_base(
+                value("/run/user/501"),
+                value("/Users/a"),
+                value("/var/tmp"),
+                macos,
+            );
             assert_eq!(base, PathBuf::from("/run/user/501"));
         }
     }
@@ -149,13 +159,25 @@ mod tests {
 
     #[test]
     fn other_systems_without_xdg_keep_tmpdir_then_tmp() {
-        assert_eq!(runtime_base(None, value("/home/a"), value("/var/tmp"), false), PathBuf::from("/var/tmp"));
-        assert_eq!(runtime_base(None, value("/home/a"), None, false), PathBuf::from("/tmp"));
+        assert_eq!(
+            runtime_base(None, value("/home/a"), value("/var/tmp"), false),
+            PathBuf::from("/var/tmp")
+        );
+        assert_eq!(
+            runtime_base(None, value("/home/a"), None, false),
+            PathBuf::from("/tmp")
+        );
     }
 
     #[test]
     fn empty_values_count_as_unset() {
-        assert_eq!(runtime_base(value(""), value(""), value(""), true), PathBuf::from("/tmp"));
-        assert_eq!(runtime_base(value(""), None, value("/var/tmp"), true), PathBuf::from("/var/tmp"));
+        assert_eq!(
+            runtime_base(value(""), value(""), value(""), true),
+            PathBuf::from("/tmp")
+        );
+        assert_eq!(
+            runtime_base(value(""), None, value("/var/tmp"), true),
+            PathBuf::from("/var/tmp")
+        );
     }
 }
