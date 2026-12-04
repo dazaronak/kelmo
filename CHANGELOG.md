@@ -6,6 +6,8 @@ entry here.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-04
+
 ### Changed
 
 - The editor keeps more of what a note says. Its instructions now open with a writing rule: every claim of a
