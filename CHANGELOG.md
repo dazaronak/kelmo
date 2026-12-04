@@ -6,6 +6,21 @@ entry here.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-04
+
+### Changed
+
+- The editor keeps more of what a note says. Its instructions now open with a writing rule: every claim of a
+  source reaches an item, and every number, date, name, hash, branch, path, command, version, id and quoted
+  word stays character for character. Every later round of a conversation restates the rule, because those
+  rounds reach the model as short updates far from the instructions. A personal figure (an amount of
+  personal money, a salary, a bank account or card number, a home address) is written as "kept in the
+  archive". In a replay of 37 real notes through the same model and executor, the claims a blind auditor
+  found missing fell from 53 to 10, and the editor's model calls from 54 to 33.
+- A note of one project no longer carries the person pages (layout `person`) to the editor unless it
+  selected one of them or a selected page depends on one. They filled a large part of each request and are
+  context for person and life notes. Protected pages of other layouts still reach every request whole.
+
 ### Fixed
 
 - On macOS the daemon's runtime directory (its socket, `endpoint.json`, `tools.json` and `pid`) moves from the

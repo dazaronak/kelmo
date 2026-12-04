@@ -503,7 +503,12 @@ def test_the_instructions_and_the_schema_follow_what_the_request_carries():
     for text in (editor.EDITING, editor.EDITING_COVERED):
         assert '@@' not in text
     assert '"units"' not in editor.EDITING and '"left"' not in editor.EDITING
-    assert editor.EDITING_COVERED.splitlines()[1].startswith('When a source carries "units", your proposal says')
+    # The writing rule comes first in both, right after the goal; the accounting rule follows it at once.
+    for text in (editor.EDITING, editor.EDITING_COVERED):
+        assert text.splitlines()[2].startswith('The writing rule comes first')
+    rule_end = editor.EDITING_COVERED.index('quoted words.\n') + len('quoted words.\n')
+    assert editor.EDITING_COVERED[rule_end:].startswith('When a source carries "units", your proposal says')
+    assert 'is written as "kept in the archive", never as the figure itself' in editor.EDITING
     assert 'left' not in editor.EDITING_SCHEMA['properties']
     assert 'units' not in editor.EDITING_SCHEMA['properties']['facts']['items']['properties']
     assert editor.EDITING_COVERED_SCHEMA['properties']['left']['items']['properties']['reason']['enum'] == \

@@ -146,7 +146,14 @@ def editor_view(reader, generation, project, selected, budget_tokens, *, source_
     needed = {other for target in [*selected, *expansions]
               for other in dependencies(registry, target)} - set(selected)
     rules, readable = [], []
+    # Person pages (layout person) are context for person and life notes. A note of another project reads
+    # them only when it selected one or a selected page depends on one: elsewhere they fill a large part of
+    # the payload and draw the model away from the notes. Protected pages of other layouts are always sent.
+    person_scope = project in ('person', 'life')
     for page in mandatory:
+        if (not person_scope and page.path not in needed and page.path not in selected
+                and (registry['pages'].get(page.path) or {}).get('layout') == 'person'):
+            continue
         rule = {'target': page.path, 'content': page.content.decode('utf-8')}
         if page.path in needed and page.path in registry['pages']:
             rule.update(entities(registry, page.path), readable=True)

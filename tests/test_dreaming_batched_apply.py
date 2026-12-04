@@ -89,7 +89,7 @@ def notes(count, project='app', start=0):
 
 
 PAD = 'The audit recorded the same reading on every shift of that week. '
-SHRINK_BUDGET = 2600
+SHRINK_BUDGET = 2357
 
 
 def long_notes(count, pads=12, project='app'):
@@ -465,9 +465,10 @@ def test_the_notes_behind_a_collided_note_rejoin_one_batch_after_it(world):
 def test_the_budget_shrink_drops_the_newest_source_and_it_stays_in_the_pass(world):
     from kelmo.creation import apply_pending
     # Measured on this fixture with FEATURE selected (the batch view's `budget.used_tokens`): the fixed
-    # part of the view costs 687, the FEATURE page 272 and each 841-character note 464, so the
-    # three-source view needs 2079 and the two-source one 1886. A batch also keeps a quarter of its budget
-    # free for receipts: at SHRINK_BUDGET that is 650, three notes leave 521 and two leave 714. The batch
+    # part of the view costs 444 (no person page: these notes do not select it), the FEATURE page 272 and
+    # each 841-character note 464, so the three-source view needs 1836 and the two-source one 1643. A batch
+    # also keeps a quarter of its budget free for receipts: at SHRINK_BUDGET that is 589, three notes leave
+    # 521 and two leave 714. The batch
     # therefore shrinks from the newest source, which the same pass then publishes alone.
     editor_mode(world, budget=SHRINK_BUDGET)
     ids = capture(world, long_notes(3))
@@ -514,7 +515,7 @@ def test_a_note_the_batch_is_sized_without_takes_its_own_pages_out_of_the_view(w
     receipts: once that note is left for the next turn, the two notes the batch keeps read only the page
     they selected."""
     from test_editor_scoping import NOTES
-    editor_mode(world, budget=2000)
+    editor_mode(world, budget=1757)
     texts = long_notes(3, pads=2)
     ids = capture(world, texts[:2]) + capture(world, texts[2:], selected=(FEATURE, NOTES))
     model = counted(Reconciling(world))
@@ -535,10 +536,10 @@ def test_a_batch_reconcile_past_the_receipt_ceiling_runs_no_search_and_keeps_the
     from kelmo import outcomes
     from kelmo.creation import apply_pending
     from kelmo.fact_checks import binding
-    # At 2000 the three notes leave 588 of the 500 a batch of this budget keeps for receipts, so all three
+    # At 1757 the three notes leave 588 of the 439 a batch of this budget keeps for receipts, so all three
     # go together. The receipts may take half of the budget and never more than that room, so the room is
     # the ceiling here.
-    budget = 2000
+    budget = 1757
     editor_mode(world, budget=budget)
     ids = capture(world, notes(3))
     before = commits(world)

@@ -23,6 +23,14 @@ def test_an_update_carries_only_what_changed():
     assert conversation.update({'pages': [1, 2]}, {'pages': [1]})['changed'] == {'pages': [1]}
 
 
+def test_every_update_restates_the_writing_rule():
+    """A later round reaches the model as a delta far from the instructions: the update itself carries the
+    writing rule, so the round that writes facts reads it again."""
+    message = conversation.update({'expansions_left': 2}, {'expansions_left': 1})
+    assert 'The writing rule still holds' in message['update']
+    assert 'exact numbers, names, paths, ids and quoted words' in message['update']
+
+
 def test_the_first_turn_starts_and_later_turns_update():
     key = conversation.key('edit_pages', 'op-1', 'secret-token')
     assert 'secret-token' not in key and len(key) == 32
