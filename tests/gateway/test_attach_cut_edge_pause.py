@@ -21,7 +21,12 @@ from test_attach_cut import bridge, requests  # noqa: E402,F401
 from kelmo.core.edge_core import EdgeCore  # noqa: E402
 from kelmo.errors import KelmoError  # noqa: E402
 
-SLACK = 0.3  # starting the command's thread, a bridge process, joining
+# The read's deadline leaves a loaded runner time to send it, see it cut and start the first reconnect pause; a
+# holder that keeps the outbox (wrongly waited for, if the test fails) lets go only after HOLD, and the assert sits
+# between the two, so a thread starved of CPU never decides it.
+DEADLINE = 4.0
+HOLD = 30.0
+SEPARATE = DEADLINE + 8.0
 
 
 class Context:
@@ -38,10 +43,10 @@ class Context:
 def test_a_cut_read_whose_reconnect_pause_cannot_take_the_outbox_back_fails_inside_its_deadline(bridge):  # noqa: F811 - the fixture
     # The read is answered by nothing: its channel closes after it was sent, and the daemon stays gone while
     # the read reconnects, so every reconnect pauses.
-    daemon, client = bridge(Connection(ANSWER, CLOSE, gone=10.0))
+    daemon, client = bridge(Connection(ANSWER, CLOSE, gone=HOLD + 10.0))
     core = EdgeCore(client.profile.root, client=client)
     core.wake = lambda: None  # the deliverer must not take the outbox on its own during the test
-    deadline = 2.0
+    deadline = DEADLINE
     lent = threading.Event()
     real_pause = core._pause
 
@@ -63,10 +68,10 @@ def test_a_cut_read_whose_reconnect_pause_cannot_take_the_outbox_back_fails_insi
         began = time.monotonic()
         thread = threading.Thread(target=read, daemon=True)
         thread.start()
-        assert lent.wait(deadline), 'the read never paused to reconnect'
-        assert core._owner.acquire(timeout=5), 'the read never lent the outbox out'
+        assert lent.wait(HOLD), 'the read never paused to reconnect'
+        assert core._owner.acquire(timeout=HOLD), 'the read never lent the outbox out'
         try:
-            thread.join(deadline + 3.0)
+            thread.join(HOLD)
             ended = time.monotonic() - began
         finally:
             core._owner.release()
@@ -76,7 +81,7 @@ def test_a_cut_read_whose_reconnect_pause_cannot_take_the_outbox_back_fails_insi
         core.close()
 
     result = outcome[0]
-    assert ended < deadline + SLACK, (ended, result)
+    assert ended < SEPARATE, (ended, result)  # its 4 s deadline, not the holder's 30 s
     assert isinstance(result, KelmoError), result
     assert (result.code, getattr(result, 'retryable', None)) == ('E_BUSY', True), result
     assert [op for op, _, _ in requests(daemon)] == ['search']

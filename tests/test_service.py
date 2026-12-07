@@ -280,8 +280,9 @@ engine.git=interrupted
 with patch('kelmo.store.memory.store.embed',return_value=bytes(384*4)), Service(ROOT) as service:
     service.run(OPERATION)
 '''.replace('SOURCE', repr(str(source_root))).replace('AFTER', repr(after_commit)).replace('ROOT', repr(str(service.root))).replace('OPERATION', repr(operation_id))
+    # Seconds on an idle machine; the limit only stops a hang, so a loaded runner never reaches it.
     result = subprocess.run([sys.executable, '-I', '-c', program],
-                            capture_output=True, text=True, timeout=20, check=False)
+                            capture_output=True, text=True, timeout=120, check=False)
     assert result.returncode == 77, result.stderr
 
 

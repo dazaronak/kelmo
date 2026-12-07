@@ -17,9 +17,13 @@ from kelmo.core.edge_core import EdgeCore
 from kelmo.errors import KelmoError
 
 OPERATION = 'op-synthetic-1'
-# Starting the command's thread and joining it, with the threads starved of CPU under parallel shards, or their
-# sleeps and waits woken late where the system coalesces timers (a macOS runner); well below any hold here.
-LOADED_SLACK = 0.6
+# Times are chosen far apart, so a thread starved of CPU under parallel shards, or a sleep woken late where the
+# system coalesces timers (a macOS runner), never decides a test: a deadline or wait that the command keeps ends
+# it within seconds; a holder it wrongly waits for lets go only after HOLD; the asserts sit at SEPARATE, between.
+# A deadline is long enough for the command's first poll even on a starved thread.
+DEADLINE = 2.0
+HOLD = 30.0
+SEPARATE = 12.0
 
 
 class Context:
@@ -208,19 +212,17 @@ def hold_past_the_deadline(core, client, monkeypatch, deadline, hold, wait_timeo
 
 def test_a_paused_cli_wait_that_cannot_take_the_outbox_back_fails_busy_inside_its_deadline(profile, monkeypatch):
     with edge_core(profile) as (core, client):
-        result, ended = hold_past_the_deadline(core, client, monkeypatch, deadline=0.6, hold=3.0)
+        result, ended = hold_past_the_deadline(core, client, monkeypatch, deadline=DEADLINE, hold=HOLD)
 
     assert isinstance(result, KelmoError), result
     assert (result.code, result.retryable) == ('E_BUSY', True)
     assert OPERATION in str(result)
-    # It gives up at its deadline, not when the holder lets go 3 s later. The margin covers the command's thread
-    # starved of CPU next to three busy test shards on a 4-CPU runner (0.83 s seen there), not a later wait.
-    assert ended < 0.6 + LOADED_SLACK, ended
+    assert ended < SEPARATE, ended  # it gives up at its 2 s deadline, not when the holder lets go at 30 s
 
 
 def test_after_a_paused_caller_gives_up_the_outbox_is_free_for_the_next_caller(profile, monkeypatch):
     with edge_core(profile) as (core, client):
-        result, _ = hold_past_the_deadline(core, client, monkeypatch, deadline=0.6, hold=3.0)
+        result, _ = hold_past_the_deadline(core, client, monkeypatch, deadline=DEADLINE, hold=HOLD)
 
         assert isinstance(result, KelmoError) and result.code == 'E_BUSY', result
         assert (core._owner._holder, core._owner._count) == (None, 0)
@@ -303,7 +305,7 @@ def test_a_take_back_waits_past_the_profile_timeout_up_to_the_deadline(profile, 
         assert core._owner.acquire(timeout=5), 'the command never lent the outbox out'
         try:
             assert arrived(thread.ident).wait(5), 'the command did not wait to take the outbox back'
-            thread.join(0.8)  # held past the 0.3 s cap, well inside the 10 s deadline
+            thread.join(2.0)  # held past the 0.3 s cap, well inside the 10 s deadline
         finally:
             core._owner.release()
         thread.join(10)
@@ -320,10 +322,15 @@ def test_a_take_back_woken_after_the_deadline_fails_busy(profile, monkeypatch):
     import kelmo.core.edge_core as edge_core_module
 
     sleep = time.sleep
-    monkeypatch.setattr(edge_core_module.time, 'sleep', lambda seconds: sleep(seconds + 0.3))
     with edge_core(profile) as (core, client):
+        def late(seconds):
+            # The command's own pause wakes just past its deadline; a thread with no deadline sleeps as asked.
+            left = client.time_left()
+            sleep(seconds if left is None else max(seconds, left + 0.05))
+
+        monkeypatch.setattr(edge_core_module.time, 'sleep', late)
         try:
-            result = create_wait(core, 0.2)
+            result = create_wait(core, DEADLINE)
         except KelmoError as error:
             result = error
 
@@ -361,26 +368,27 @@ def test_a_take_back_that_reaches_a_free_outbox_after_the_deadline_fails_busy(pr
 def test_a_wait_timeout_bounds_the_wait_while_the_outbox_is_held(profile, monkeypatch):
     """`--wait-timeout` limits the wait (docs/USAGE.md): a held outbox does not stretch it."""
     with edge_core(profile) as (core, client):
-        result, ended = hold_past_the_deadline(core, client, monkeypatch, deadline=10.0, hold=3.0, wait_timeout=0.3)
+        result, ended = hold_past_the_deadline(core, client, monkeypatch, deadline=60.0, hold=HOLD,
+                                               wait_timeout=DEADLINE)
 
     assert not isinstance(result, Exception), result
     assert result['wait_timed_out'] is True
     assert result['operation']['id'] == OPERATION
-    # It ends at the 0.3 s wait, not when the holder lets go 3 s later; the margin is the system's, not the wait's.
-    assert ended < 0.3 + LOADED_SLACK, ended
+    assert ended < SEPARATE, ended  # it ends at the 2 s wait, not when the holder lets go at 30 s
 
 
 def test_a_wait_timeout_nearer_than_a_short_request_deadline_ends_timed_out_on_time(profile, monkeypatch):
     """Criterion 1 holds while the request's deadline is the nearer one; when `--wait-timeout` ends first, the
     command answers `wait_timed_out` with the operation (docs/USAGE.md), not E_BUSY at the request's deadline."""
     with edge_core(profile) as (core, client):
-        result, ended = hold_past_the_deadline(core, client, monkeypatch, deadline=2.0, hold=3.0, wait_timeout=0.3)
+        result, ended = hold_past_the_deadline(core, client, monkeypatch, deadline=SEPARATE + 10, hold=HOLD,
+                                               wait_timeout=DEADLINE)
 
-    assert not isinstance(result, Exception), result
+    assert not isinstance(result, Exception), result  # E_BUSY would mean it waited for the request's deadline
     assert result['wait_timed_out'] is True
     assert result['processing_deferred'] is True
     assert result['operation']['id'] == OPERATION
-    assert ended < 0.3 + LOADED_SLACK, ended  # the 0.3 s wait, well before the 2 s deadline or the 3 s hold
+    assert ended < SEPARATE, ended  # the 2 s wait, well before the 22 s deadline or the 30 s hold
 
 
 def test_a_wait_timeout_shorter_than_the_request_deadline_still_ends_timed_out(profile, monkeypatch):

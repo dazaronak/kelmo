@@ -10,6 +10,8 @@ from daemon_harness import error_of, wait_for
 
 
 STUB = Path(__file__).with_name("stub_d58.py")
+# A wait or deadline that is not the thing under test: far longer than a loaded runner needs.
+GRANT = 60.0
 
 
 def start_d58(start, monkeypatch, **options):
@@ -104,35 +106,41 @@ def test_core_inherits_daemon_limit_capped_for_select(start, monkeypatch):
 
 
 def test_planned_soft_limit_restart_spares_budget_but_crashes_consume_it(start, monkeypatch):
-    daemon = start_d58(start, monkeypatch, restart_max=1, sample_ms=100,
+    """Only the restart budget is under test. The drain window, the call deadlines and the waits are far longer
+    than a slow core start or drain on a loaded runner, so neither can pass for a spent budget."""
+    daemon = start_d58(start, monkeypatch, restart_max=1, sample_ms=100, drain_timeout_ms=30000,
                        state_budget={"soft_mb": 80}, state_argv=["--soft-trigger-once"])
     client = daemon.client()
-    wait_for(lambda: daemon.settled(restarts=1), what="planned soft-limit restart")
+    wait_for(lambda: daemon.settled(restarts=1), timeout=GRANT, what="planned soft-limit restart")
     assert recycle_asks(daemon) == 1
 
-    header, body = client.reply(client.call("state.crash_once"))
-    assert header["ok"] is True and body["recovered"] is True
-    wait_for(lambda: daemon.settled(restarts=2), what="one crash restart after the planned restart")
+    header, body = client.reply(client.call("state.crash_once", deadline_ms=int(GRANT * 1000)), timeout=GRANT)
+    assert header["ok"] is True and body["recovered"] is True, (header, body)
+    wait_for(lambda: daemon.settled(restarts=2), timeout=GRANT, what="one crash restart after the planned restart")
     assert daemon.proc.poll() is None
 
-    error = error_of(client.reply(client.call("state.crash_never"))[0])
+    error = error_of(client.reply(client.call("state.crash_never", deadline_ms=int(GRANT * 1000)),
+                                  timeout=GRANT)[0])
     assert error["code"] == "E_CORE_RESTARTED"
-    assert daemon.wait_exit(timeout=15) == 70
+    assert daemon.wait_exit(timeout=GRANT) == 70
 
 
 def test_first_stop_during_planned_restart_gets_a_fresh_drain(start, monkeypatch):
-    drain_ms = 1000
+    """The planned restart's drain window is 5 s. SIGTERM comes 3 s into it, and the core needs 3 s more after
+    that: past the old window by 1 s, inside a fresh one by 2 s. The 3 s are counted from when the core got the
+    stop, not from when the test noticed it, so a test thread that runs late only shortens its own 2 s margin."""
+    drain_ms, stop_after, linger = 5000, 3.0, 3.0
     daemon = start_d58(start, monkeypatch, sample_ms=100, drain_timeout_ms=drain_ms,
                        state_budget={"soft_mb": 80},
                        state_argv=["--soft-trigger-once", "--hold-admin-stop",
-                                   "--linger-after-stop", "0.45"])
+                                   "--linger-after-stop", str(linger)])
+    stop = daemon.scratch / "state.admin-stop"
     try:
-        wait_for(lambda: (daemon.scratch / "state.admin-stop").exists(),
-                 what="planned admin.stop reaching the core")
+        wait_for(lambda: stop.exists() and stop.read_text(), what="planned admin.stop reaching the core")
         original_pid = daemon.core()["pid"]
-        began = time.monotonic()
-        wait_for(lambda: time.monotonic() - began >= 0.7,
-                 what="most of the planned drain window to elapse")
+        began = float(stop.read_text())
+        assert stop_after + linger > drain_ms / 1000 > linger
+        wait_for(lambda: time.monotonic() - began >= stop_after, what="most of the planned drain window to elapse")
         daemon.proc.send_signal(signal.SIGTERM)
         (daemon.scratch / "state.release-admin-stop").touch()
         assert daemon.wait_exit(timeout=10) == 0

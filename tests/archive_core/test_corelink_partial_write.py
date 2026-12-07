@@ -9,6 +9,9 @@ from kelmo.core import corelink, wire
 from kelmo.core.context import Context
 from kelmo.core.corelink import CoreLink
 
+# A local socket should deliver queued bytes immediately; 10 s leaves room for a starved test process.
+GRANT = 10.0
+
 
 class HalfThenFull(socket.socket):
     """A real socket whose first send writes half the frame and whose next send fails with no buffer space."""
@@ -40,11 +43,19 @@ def _link(cls):
     return parent, link
 
 
-def _drain(parent, seconds=1.0):
-    return _drain_to_end(parent, seconds)[0]
+def _one_frame(parent, seconds=GRANT):
+    """The first whole frame kelmod's end reads, by its 4-byte length prefix, within `seconds`."""
+    parent.settimeout(seconds)
+    data = b''
+    while len(data) < 4 or len(data) < 4 + int.from_bytes(data[:4], 'big'):
+        chunk = parent.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    return data
 
 
-def _drain_to_end(parent, seconds=1.0):
+def _drain_to_end(parent, seconds=GRANT):
     """What kelmod's end reads within `seconds`, and whether it read the end of the stream."""
     parent.settimeout(seconds)
     data = b''
@@ -88,7 +99,7 @@ def test_a_write_that_fails_before_any_byte_fails_its_call_alone():
         assert first.done() and first.exception().code == 'E_TRANSPORT', 'the unsent call was left waiting'
         link.call('archive.echo', {'n': 2}, Context.local(uuid.uuid4().hex, 30))
         assert stops == [] and not link._stopping.is_set(), stops
-        header, body = wire.decode(_drain(parent))
+        header, body = wire.decode(_one_frame(parent))
         assert (header['op'], body) == ('archive.echo', {'n': 2}), (header, body)
     finally:
         parent.close()
@@ -182,14 +193,21 @@ def test_a_confined_channel_whose_frame_was_cut_ends_so_kelmod_sees_the_end(monk
 
 def test_a_reply_ready_when_the_drain_ends_is_still_read(monkeypatch):
     """The drain's wake and a reply are ready at once: the reply is read first, then the channel ends."""
-    import time
-    monkeypatch.setattr(corelink, 'CONFINED_DRAIN_SECONDS', 0.0)
+
+    class ImmediateTimer:
+        def __init__(self, _seconds, callback):
+            self.callback = callback
+
+        def start(self):
+            self.callback()
+
+    monkeypatch.setattr(corelink.threading, 'Timer', ImmediateTimer)
     parent, child = socket.socketpair()
     channel = corelink.DescriptorChannel(child.detach())
     try:
         parent.sendall(b'reply')
         channel.shutdown(socket.SHUT_WR)
-        time.sleep(0.2)  # the drain has ended: its wake is written while the reply waits
+        # Both descriptors are ready before recv starts, so it must read the reply before honoring the wake.
         assert channel.recv(5) == b'reply', 'the drain ended the channel over a reply ready at the same moment'
         assert channel.recv(5) == b'', 'the channel did not end after the reply'
     finally:

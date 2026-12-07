@@ -7,6 +7,11 @@ from kelmo.config import Config
 from kelmo.errors import KelmoError
 from kelmo.service import Service
 
+# The database lock has a 60 s fallback; the capture's own 2 s budget must end inside the 10 s test guard.
+GRANT = 10.0
+HOLD = 60.0
+SEPARATE = 20.0
+
 
 def lines(provider, count=1):
     records = []
@@ -364,18 +369,39 @@ def test_concurrent_intake_lock_is_retryable(tmp_path):
 
 
 def test_busy_journal_does_not_outlive_capture_deadline(tmp_path):
+    """A 60 s SQLite lock must not outlast the capture's 2 s budget or the 10 s test guard."""
     import sqlite3
-    import time
+    import threading
+    from kelmo.sessions import Sessions
+
     sessions, enrolled, source = setup(tmp_path)
-    writer = sqlite3.connect(sessions.config.state / 'journal.sqlite3')
+    config = sessions.config
+    sessions.close()
+    writer = sqlite3.connect(config.state / 'journal.sqlite3', timeout=HOLD)
     writer.execute('BEGIN IMMEDIATE')
-    started = time.monotonic()
+    finished = threading.Event()
+    outcome = []
+
+    def capture():
+        client = Sessions(config)
+        try:
+            try:
+                outcome.append(client.capture('claude', 'native', source, enrolled, 'PreCompact',
+                                              time_budget=2))
+            except BaseException as error:  # noqa: BLE001 - inspected below; the worker must always be joined
+                outcome.append(error)
+        finally:
+            client.close()
+            finished.set()
+
+    thread = threading.Thread(target=capture)
     try:
-        with pytest.raises(KelmoError) as error:
-            sessions.capture('claude', 'native', source, enrolled, 'PreCompact', time_budget=0.1)
-        assert error.value.code in ('E_BUSY', 'E_CAPTURE_RETRY')
-        assert time.monotonic() - started < 1
+        thread.start()
+        assert finished.wait(GRANT), 'capture waited for the held 60 s journal transaction'
     finally:
         writer.rollback()
         writer.close()
-        sessions.close()
+        thread.join(SEPARATE)
+    assert not thread.is_alive()
+    assert len(outcome) == 1 and isinstance(outcome[0], KelmoError), outcome
+    assert outcome[0].code in ('E_BUSY', 'E_CAPTURE_RETRY')

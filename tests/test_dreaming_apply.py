@@ -7,6 +7,12 @@ import pytest
 
 from test_editor_scoping import FEATURE, HUB, Scripted, build_world
 
+# Event-driven calls finish within GRANT while a peer can hold the worker path for HOLD; SEPARATE is
+# for joining cleanup threads after the tested operation has been released.
+GRANT = 10.0
+HOLD = 60.0
+SEPARATE = 20.0
+
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
@@ -192,9 +198,10 @@ def test_a_pass_waiting_for_an_older_note_lets_go_of_the_baton(world):
                 took.set()
         thread = threading.Thread(target=writer, daemon=True)
         thread.start()
-        if not took.wait(5):
+        if not took.wait(SEPARATE):
             raise AssertionError('a writer could not take the baton while the pass waited')
-        thread.join(5)
+        thread.join(SEPARATE)
+        assert not thread.is_alive(), 'the writer did not release the baton'
         world.service.run(older['id'])  # the worker's write, which needed that baton
 
     boundary = capture_boundary(world.service.journal.conn)  # as core.jobs, before the first step
@@ -209,11 +216,9 @@ def test_a_pass_waiting_for_an_older_note_lets_go_of_the_baton(world):
 
 @pytest.mark.parametrize('slow', ['semantic_projection', 'publish_semantic'])
 def test_a_capture_during_a_publication_does_not_wait_for_it(world, monkeypatch, slow):
-    """A note's publication renders pages and commits Git; the journal sees only its prepare and its finish. A
-    capture that arrives meanwhile is written at once instead of waiting for the whole publication, and every use
-    of the shared journal connection still holds the baton."""
+    """The publisher may be held for 60 s; capture must finish within 10 s while it is still held, and the baton
+    protects every use of the shared journal connection."""
     import threading
-    import time
     from kelmo.core import baton as batons
     from kelmo.creation import apply_pending, capture_boundary
     from kelmo.service import Service
@@ -230,7 +235,7 @@ def test_a_capture_during_a_publication_does_not_wait_for_it(world, monkeypatch,
 
     def held(*args, **kwargs):
         entered.set()
-        if not release.wait(30):
+        if not release.wait(HOLD):
             raise AssertionError('the publication was never let go')
         return real(*args, **kwargs)
 
@@ -253,28 +258,31 @@ def test_a_capture_during_a_publication_does_not_wait_for_it(world, monkeypatch,
     try:
         pass_thread.start()
         assert entered.wait(30), 'the publication never started'
-        began = time.monotonic()
         capture_thread.start()
-        fast = captured.wait(3)
-        took = time.monotonic() - began
+        fast = captured.wait(GRANT)
         release.set()
-        capture_thread.join(30)
-        pass_thread.join(60)
+        capture_thread.join(SEPARATE)
+        pass_thread.join(SEPARATE)
     finally:
         release.set()
+        if capture_thread.ident is not None:
+            capture_thread.join(SEPARATE)
+        if pass_thread.ident is not None:
+            pass_thread.join(SEPARATE)
         batons.install(None)
         world.service.journal.guard = None
-    assert fast, f'the capture waited for the publication ({took:.1f} s)'
+    assert fast, 'the capture waited for the held publication'
+    assert not capture_thread.is_alive() and not pass_thread.is_alive()
     assert outcome['report']['applied'] == [note['id']]
     assert world.service.journal.get(outcome['capture']['id'])['terminal'] == 0
 
 
 def test_a_writer_waiting_for_the_worker_lock_during_a_publication_lets_it_finish(world, monkeypatch):
-    """A publisher holds the worker lock and publishes with the baton released. An interactive writer that holds the
-    baton and asks for the worker lock waits for it without the baton, so the publication takes the baton back to
-    write its receipt, and both finish in seconds: no wait until the worker lock times out, no E_BUSY."""
+    """The publisher holds the worker lock while blocked for up to 60 s. The writer must reach that lock, release
+    the baton while waiting, and let both operations finish within 10 s after release."""
+    import fcntl
     import threading
-    import time
+    from pathlib import Path
     from kelmo.core import baton as batons
     from kelmo.creation import apply_pending, capture_boundary
     from kelmo.publication import coordinator_lock
@@ -291,24 +299,43 @@ def test_a_writer_waiting_for_the_worker_lock_during_a_publication_lets_it_finis
 
     def held(*args, **kwargs):
         entered.set()
-        if not release.wait(30):
+        if not release.wait(HOLD):
             raise AssertionError('the publication was never let go')
         return real(*args, **kwargs)
 
     monkeypatch.setattr(engine, 'publish_semantic', held)
     outcome, order = {}, []
+    waiting_for_worker_lock = threading.Event()
+    pass_done, writer_done = threading.Event(), threading.Event()
+    worker_lock = world.service.config.internal('.state/worker.lock')
+    flock = fcntl.flock
+
+    def observe_worker_lock(lock, operation):
+        try:
+            return flock(lock, operation)
+        except BlockingIOError:
+            if Path(lock.name) == worker_lock and operation & fcntl.LOCK_EX:
+                waiting_for_worker_lock.set()
+            raise
+
+    monkeypatch.setattr(fcntl, 'flock', observe_worker_lock)
 
     def apply():
-        outcome['report'] = apply_pending(world.service, echo_export(world),
-                                          step=lambda: baton.hold(interactive=False), boundary=boundary)
-        order.append('pass')
+        try:
+            outcome['report'] = apply_pending(world.service, echo_export(world),
+                                              step=lambda: baton.hold(interactive=False), boundary=boundary)
+            order.append('pass')
+        finally:
+            pass_done.set()
 
     def writer():
         try:
-            with baton.hold(), coordinator_lock(world.service.config):
+            with baton.hold(), coordinator_lock(world.service.config, timeout=SEPARATE):
                 order.append('writer')
         except Exception as error:  # noqa: BLE001 - reported below
             outcome['writer'] = error
+        finally:
+            writer_done.set()
 
     world.service.journal.guard = baton.check
     batons.install(baton)
@@ -318,19 +345,22 @@ def test_a_writer_waiting_for_the_worker_lock_during_a_publication_lets_it_finis
         pass_thread.start()
         assert entered.wait(30), 'the publication never started'
         writer_thread.start()
-        time.sleep(0.3)  # the writer now holds the baton's turn and waits for the worker lock
-        began = time.monotonic()
+        assert waiting_for_worker_lock.wait(GRANT), 'the writer never reached the held worker lock'
         release.set()
-        pass_thread.join(20)
-        writer_thread.join(20)
-        took = time.monotonic() - began
+        assert pass_done.wait(GRANT), 'the publisher did not finish after the worker lock was released'
+        assert writer_done.wait(GRANT), 'the writer did not finish after the worker lock was released'
     finally:
         release.set()
+        if pass_thread.ident is not None:
+            pass_thread.join(SEPARATE)
+        if writer_thread.ident is not None:
+            writer_thread.join(SEPARATE)
         batons.install(None)
         world.service.journal.guard = None
     assert 'writer' not in outcome, outcome.get('writer')
     assert outcome['report']['applied'] == [note['id']]
-    assert sorted(order) == ['pass', 'writer'] and took < 10, (order, took)
+    assert sorted(order) == ['pass', 'writer'], order
+    assert not pass_thread.is_alive() and not writer_thread.is_alive()
 
 
 def test_a_dream_apply_reaches_the_journal_only_inside_its_steps(world, tmp_path):

@@ -4,7 +4,6 @@ older outbox at the same time."""
 import sqlite3
 import sys
 import threading
-import time
 
 from kelmo.client import Outbox, SharedClient, prepare_profile
 from kelmo.config import ClientProfile
@@ -53,7 +52,9 @@ def test_a_cut_read_leaves_the_channel_another_thread_opened_in_its_place(tmp_pa
     assert sends == ['dead', 'replacement']
 
 
-def test_an_older_outbox_opened_while_another_process_migrates_it_opens(tmp_path):
+def test_an_older_outbox_opened_while_another_process_migrates_it_opens(tmp_path, monkeypatch):
+    import kelmo.client as client_module
+
     directory = tmp_path / 'outbox'
     Outbox(directory).close()
     path = directory / 'outbox.sqlite3'
@@ -62,6 +63,38 @@ def test_an_older_outbox_opened_while_another_process_migrates_it_opens(tmp_path
     other = sqlite3.connect(path, isolation_level=None)
     other.execute('BEGIN IMMEDIATE')  # another process is opening the same older outbox and migrating it
     outcome = []
+    attempting = threading.Event()
+    real_connect = client_module.sqlite3.connect
+
+    class ObservedConnection:
+        def __init__(self, connection):
+            object.__setattr__(self, '_connection', connection)
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+        def __setattr__(self, name, value):
+            setattr(self._connection, name, value)
+
+        def __enter__(self):
+            self._connection.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self._connection.__exit__(*args)
+
+        def execute(self, statement, *args, **kwargs):
+            if statement == 'BEGIN IMMEDIATE':
+                attempting.set()
+            return self._connection.execute(statement, *args, **kwargs)
+
+    def connect(*args, **kwargs):
+        connection = real_connect(*args, **kwargs)
+        if threading.current_thread().name == 'outbox-migrator':
+            return ObservedConnection(connection)
+        return connection
+
+    monkeypatch.setattr(client_module.sqlite3, 'connect', connect)
 
     def open_outbox():
         try:
@@ -69,12 +102,17 @@ def test_an_older_outbox_opened_while_another_process_migrates_it_opens(tmp_path
         except Exception as error:  # noqa: BLE001 - the failure is the outcome under test
             outcome.append(error)
 
-    opener = threading.Thread(target=open_outbox)
+    opener = threading.Thread(target=open_outbox, name='outbox-migrator', daemon=True)
     opener.start()
-    time.sleep(0.5)
-    other.execute('ALTER TABLE entries ADD COLUMN cuts INTEGER NOT NULL DEFAULT 0')
-    other.execute('COMMIT')
-    other.close()
-    opener.join(30)
+    try:
+        assert attempting.wait(10), 'the second opener never reached the schema lock'
+    finally:
+        try:
+            other.execute('ALTER TABLE entries ADD COLUMN cuts INTEGER NOT NULL DEFAULT 0')
+            other.execute('COMMIT')
+        finally:
+            other.close()
+            opener.join(60)
+            if outcome and isinstance(outcome[0], Outbox):
+                outcome[0].close()
     assert len(outcome) == 1 and isinstance(outcome[0], Outbox), outcome
-    outcome[0].close()

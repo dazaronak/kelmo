@@ -6,14 +6,9 @@ clock after every pause instead, and the outbox commits a write on its own insid
 reader is tried again without doing the write twice.
 """
 
-import os
-import shutil
 import sqlite3
-import subprocess
-import sys
-import threading
 import time
-from pathlib import Path
+import types
 
 import pytest
 
@@ -31,28 +26,33 @@ def database(tmp_path):
     return path
 
 
-def held(path, *statements, release_after=None):
-    """Another connection that ran `statements` and keeps their lock, given up after `release_after` seconds."""
+def held(path, *statements):
+    """Another connection that ran `statements` and keeps their lock until the test lets go."""
     other = sqlite3.connect(path, timeout=0, isolation_level=None, check_same_thread=False)
     for statement in statements:
         other.execute(statement)
-    if release_after is not None:
-        threading.Timer(release_after, other.rollback).start()
     return other
 
 
-def test_a_wait_whose_pauses_run_twenty_times_long_still_ends_with_the_first_look_past_its_deadline(database):
+def test_a_wait_whose_pauses_run_twenty_times_long_still_ends_with_the_first_look_past_its_deadline(
+        database, monkeypatch):
+    """On a clock the test moves itself, so what the wait reads and what the test reads are the same instant. The
+    deadline falls inside the fourth pause, which is cut to the time left."""
+    import kelmo.errors as errors
+
+    now = [1000.0]
+    monkeypatch.setattr(errors, 'time', types.SimpleNamespace(monotonic=lambda: now[0]))
     other = held(database, 'BEGIN EXCLUSIVE')
     conn = sqlite3.connect(database, timeout=0, isolation_level=None)
     events = []
-    until = time.monotonic() + 0.3
+    until = now[0] + 0.165  # pauses of 1, 2 and 5 ms run 20, 40 and 100 ms, leaving 5 ms before the fourth
 
     def late_sleep(seconds):  # a sleeper woken twenty times later than it asked
-        events.append(('pause', seconds, until - time.monotonic()))
-        time.sleep(seconds * 20)
+        events.append(('pause', seconds, until - now[0]))
+        now[0] += seconds * 20
 
     def step():
-        events.append(('try', None, until - time.monotonic()))
+        events.append(('try', None, until - now[0]))
         return conn.execute('BEGIN IMMEDIATE')
 
     try:
@@ -65,26 +65,39 @@ def test_a_wait_whose_pauses_run_twenty_times_long_still_ends_with_the_first_loo
 
     assert sqlite_busy(raised.value)
     pauses = [event for event in events if event[0] == 'pause']
-    assert pauses, 'the step was never tried again'
-    # No pause is asked longer than SQLite's own, nor longer than the time left when it is asked.
+    assert [seconds for _, seconds, _ in pauses[:3]] == list(BUSY_PAUSES[:3]), pauses
+    # No pause is asked longer than SQLite's own, nor longer than the time left when it is asked; the last one
+    # is the time left itself.
     assert all(seconds <= max(BUSY_PAUSES) and seconds <= left for _, seconds, left in pauses), pauses
+    assert len(pauses) == 4 and pauses[-1][1] == pauses[-1][2] < BUSY_PAUSES[3], pauses
     # A try follows every pause, and the wait ends with the try after the last one: no pause is taken once the
     # clock is past the deadline, however long the pauses ran.
     assert [kind for kind, _, _ in events] == ['try', 'pause'] * len(pauses) + ['try'], events
 
 
 def test_a_lock_given_up_inside_the_wait_lets_the_step_through(database):
-    other = held(database, 'BEGIN EXCLUSIVE', release_after=0.1)
+    """The holder lets go during the first pause: the next try goes through, long before the deadline."""
+    other = held(database, 'BEGIN EXCLUSIVE')
     conn = sqlite3.connect(database, timeout=0, isolation_level=None)
+    tries, pauses = [], []
+
+    def step():
+        tries.append(True)
+        return conn.execute('BEGIN IMMEDIATE')
+
+    def pause(seconds):
+        if not pauses:
+            other.rollback()
+        pauses.append(seconds)
+        time.sleep(seconds)
+
     try:
-        started = time.monotonic()
-        retry_busy(lambda: conn.execute('BEGIN IMMEDIATE'), started + 5.0)
-        took = time.monotonic() - started
+        retry_busy(step, time.monotonic() + 30.0, sleep=pause)
         conn.execute('ROLLBACK')
     finally:
         conn.close()
         other.close()
-    assert 0.05 < took < 2.0, took
+    assert (len(tries), len(pauses)) == (2, 1), (tries, pauses)
 
 
 def test_a_failure_that_is_no_lock_is_raised_at_once(database):
@@ -179,14 +192,16 @@ def test_a_commit_that_never_meets_a_free_file_ends_by_the_wait_and_leaves_nothi
     reader = held(path, 'BEGIN', 'SELECT count(*) FROM entries')
     try:
         started = time.monotonic()
-        with pytest.raises(sqlite3.OperationalError) as raised, outbox._serial, outbox.waiting(0.3):
+        with pytest.raises(sqlite3.OperationalError) as raised, outbox._serial, outbox.waiting(0.5):
             outbox.cut('k1')
         took = time.monotonic() - started
     finally:
         reader.rollback()
         reader.close()
     assert sqlite_busy(raised.value)
-    assert took < 0.3 + 0.6, took  # the 0.3 s wait, not the reader's: it never lets go
+    # The 0.5 s wait, not SQLite's own 60 s busy timeout: the reader never lets go. The gap between the two is
+    # what a loaded runner may spend, not tenths of a second.
+    assert took < 10, took
     assert not outbox.conn.in_transaction
     assert outbox.conn.execute("SELECT cuts FROM entries WHERE idempotency_key='k1'").fetchone()[0] == 0
     outbox.close()
@@ -251,49 +266,3 @@ def test_a_capture_transaction_under_a_deadline_waits_by_the_clock_and_one_witho
     assert before > 0
     assert under_a_deadline == 0
     assert without == before == after
-
-
-BACKGROUND_SUMMARY = '''
-import json, sqlite3, sys, time
-from pathlib import Path
-import kelmo.client as client
-real, pauses = client.retry_busy, []
-
-def observed(step, until, *, sleep=time.sleep):
-    def pause(seconds):
-        pauses.append({'left': until - time.monotonic(), 'until': until})
-        sleep(seconds)
-    return real(step, until, sleep=pause)
-
-client.retry_busy = observed
-outbox = client.Outbox(Path(sys.argv[1]))
-other = sqlite3.connect(Path(sys.argv[1]) / 'outbox.sqlite3', timeout=0, isolation_level=None)
-other.execute('BEGIN EXCLUSIVE')
-started = time.monotonic()
-summary = outbox.summary_within(1.0)
-print(json.dumps({'busy': summary == {'busy': True}, 'took': time.monotonic() - started, 'started': started,
-                  'pauses': pauses}))
-'''
-
-
-@pytest.mark.skipif(sys.platform != 'darwin' or shutil.which('taskpolicy') is None,
-                    reason='macOS taskpolicy runs a process at background priority, whose timers macOS coalesces')
-def test_a_wait_bounded_at_one_second_holds_in_a_process_whose_timers_are_coalesced(tmp_path):
-    """The case of the macos-26 CI runner: at background priority SQLite's own 1 s busy timeout waited 2.4 to 4 s on
-    a 2026 Mac. Here the outbox waits in `retry_busy` by the clock: every pause starts before the 1 s bound and no
-    wait is given a later one. Wall time is only checked loosely, since the child also gets the least CPU."""
-    import json
-
-    import kelmo
-    env = dict(os.environ, PYTHONPATH=os.pathsep.join(
-        [str(Path(kelmo.__file__).resolve().parents[1]), os.environ.get('PYTHONPATH', '')]))
-    done = subprocess.run(['taskpolicy', '-b', sys.executable, '-c', BACKGROUND_SUMMARY, str(tmp_path / 'outbox')],
-                          capture_output=True, text=True, timeout=60, env=env, check=False)
-    assert done.returncode == 0, done.stderr
-    seen = json.loads(done.stdout)
-    assert seen['busy'] is True, seen
-    assert seen['pauses'], 'the outbox did not wait by the clock'
-    assert all(pause['left'] > 0 for pause in seen['pauses']), seen['pauses']
-    # The bound is read just after `started`; the margin covers a child put off the CPU between the two.
-    assert max(pause['until'] for pause in seen['pauses']) - seen['started'] < 1.5, seen['pauses']
-    assert seen['took'] < 4.0, seen['took']

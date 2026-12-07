@@ -1,9 +1,12 @@
 """What a connection sees when it calls a core: hello, capability, lanes, overload, deadline."""
-import time
-
 import pytest
 
 from daemon_harness import error_of, wait_for
+
+# The 2 s queued-call deadline has a 60 s blocker, and the 20 s reply window leaves the two outcomes far apart.
+GRANT = 10.0
+HOLD = 60.0
+SEPARATE = 20.0
 
 
 def test_lane_runs_one_call_at_a_time_in_fifo_order(start):
@@ -22,22 +25,26 @@ def test_lane_runs_one_call_at_a_time_in_fifo_order(start):
 
 
 def test_round_robin_serves_each_origin_in_turn(start):
+    """The blocking call holds the lane until the test cancels it, however late the test thread runs, so all six
+    calls are queued behind it before the first of them can start."""
     daemon = start(lanes={"work": {"limit": 1, "queue": 16, "order": "rr"}})
     alpha = daemon.client(origin={"client_id": "a"})
     beta = daemon.client(origin={"client_id": "b"})
-    block = alpha.call("state.sleep", {"tag": "block", "seconds": 1.0})
-    wait_for(lambda: daemon.lane_counts() == (0, 1), what="the blocking call in flight")
-    alpha_calls = [alpha.call("state.sleep", {"tag": f"a{n}", "seconds": 0.05})
+    deadline_ms = int(2 * HOLD * 1000)
+    block = alpha.call("state.sleep", {"tag": "block", "seconds": HOLD}, deadline_ms=deadline_ms)
+    wait_for(lambda: daemon.lane_counts() == (0, 1), timeout=SEPARATE, what="the blocking call in flight")
+    alpha_calls = [alpha.call("state.sleep", {"tag": f"a{n}", "seconds": 0.05}, deadline_ms=deadline_ms)
                    for n in (1, 2, 3)]
-    wait_for(lambda: daemon.lane_counts() == (3, 1), what="alpha's calls queued")
-    beta_calls = [beta.call("state.sleep", {"tag": f"b{n}", "seconds": 0.05})
+    wait_for(lambda: daemon.lane_counts() == (3, 1), timeout=SEPARATE, what="alpha's calls queued")
+    beta_calls = [beta.call("state.sleep", {"tag": f"b{n}", "seconds": 0.05}, deadline_ms=deadline_ms)
                   for n in (1, 2, 3)]
-    wait_for(lambda: daemon.lane_counts() == (6, 1), what="beta's calls queued")
-    assert alpha.reply(block)[0]["ok"] is True
+    wait_for(lambda: daemon.lane_counts() == (6, 1), timeout=SEPARATE, what="beta's calls queued")
+    alpha.cancel(block)
+    assert error_of(alpha.reply(block, timeout=SEPARATE)[0])["code"] == "E_CANCELLED"
     for call_id in alpha_calls:
-        assert alpha.reply(call_id)[0]["ok"] is True
+        assert alpha.reply(call_id, timeout=SEPARATE)[0]["ok"] is True
     for call_id in beta_calls:
-        assert beta.reply(call_id)[0]["ok"] is True
+        assert beta.reply(call_id, timeout=SEPARATE)[0]["ok"] is True
     assert daemon.tags() == ["block", "a1", "b1", "a2", "b2", "a3", "b3"]
 
 
@@ -57,15 +64,14 @@ def test_a_full_queue_refuses_the_next_call_as_overloaded(start):
 def test_a_call_past_its_deadline_in_the_queue_never_reaches_the_core(start):
     daemon = start()
     client = daemon.client()
-    block = client.call("state.sleep", {"tag": "block", "seconds": 1.0})
-    late = client.call("state.sleep", {"tag": "late", "seconds": 0}, deadline_ms=200)
-    began = time.monotonic()
-    error = error_of(client.reply(late)[0])
+    block = client.call("state.sleep", {"tag": "block", "seconds": HOLD}, deadline_ms=120000)
+    late = client.call("state.sleep", {"tag": "late", "seconds": 0}, deadline_ms=2000)
+    error = error_of(client.reply(late, timeout=SEPARATE)[0])
     assert error["code"] == "E_DEADLINE"
     assert error["retryable"] is True
-    assert time.monotonic() - began < 0.9  # answered at its deadline, not when the block ends
-    assert client.reply(block)[0]["ok"] is True
     assert daemon.tags() == ["block"]
+    client.cancel(block)
+    assert error_of(client.reply(block, timeout=GRANT)[0])["code"] == "E_CANCELLED"
 
 
 def test_cancel_answers_a_queued_call_without_running_it(start):

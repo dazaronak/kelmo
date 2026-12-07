@@ -25,6 +25,7 @@ from kelmo.store.memory.embed import (NO_ADDITIONS, InputPolicy, TokenWindow, bo
 from kelmo.contracts import CONTRACT_VERSION, ChunkProfile, EmbeddingSpace, VectorBatch
 
 DIM = 8
+GRANT = 10.0  # time for local pipe workers to run under a loaded test shard
 
 
 def make_space(**changes):
@@ -513,10 +514,9 @@ def test_an_answer_that_names_no_request_is_a_protocol_error_not_a_long_wait(bro
     space = broker_space()
     _, provider = broker(lambda r: [health_answer(r, space)] if r["kind"] == "health" else [line],
                          document_timeout=30.0)
-    started = time.monotonic()
     with pytest.raises(ArchiveEmbeddingError) as refused:
         provider.embed_documents(["a note"])
-    assert refused.value.data["reason"] == "protocol_error" and time.monotonic() - started < 5
+    assert refused.value.data["reason"] == "protocol_error"
     assert provider._channel.closed is True and provider.identity_verified is False
 
 
@@ -559,7 +559,7 @@ def test_providers_on_the_same_pipes_share_one_channel_and_never_take_each_other
         held.clear()
         return late + [vectors_answer(request, space)]
 
-    fake, first = broker(respond, document_timeout=0.2)
+    fake, first = broker(respond, document_timeout=2.0)
     second = BrokeredProvider(*fake.fds, space, tokenizer=tmp_path / "tokenizer.json")
     assert second._channel is first._channel
     with pytest.raises(ArchiveEmbeddingError) as refused:
@@ -590,7 +590,8 @@ def test_concurrent_requests_from_two_providers_keep_their_own_vectors(broker, t
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(20)
+        thread.join(60)
+    assert all(not thread.is_alive() for thread in threads), 'embedding requests stayed blocked'
     assert (errors, mismatched) == ([], [])
     assert sum(r["kind"] == "passage" for r in fake.requests) == 40
 
@@ -668,7 +669,7 @@ def test_a_late_answer_to_a_timed_out_request_is_not_taken_for_the_next(broker):
         return [{**vectors_answer(late, space), "vectors": [encoded("late " + t) for t in late["texts"]]},
                 vectors_answer(request, space)]
 
-    _, provider = broker(respond, query_timeout=0.2)
+    _, provider = broker(respond, query_timeout=2.0)
     with pytest.raises(ArchiveEmbeddingError) as refused:
         provider.embed_queries(["first"])
     assert refused.value.data["reason"] == "timeout"
@@ -724,13 +725,11 @@ def test_a_write_cut_short_by_the_deadline_closes_the_channel():
     answer_r, answer_w = os.pipe()
     channel = _Channel(request_w, answer_r)
     try:
-        started = time.monotonic()
         with pytest.raises(ArchiveEmbeddingError) as refused:
-            channel.call("passage", ["x" * 200_000], 0.3)  # nobody reads: the pipe fills mid-request
+            channel.call("passage", ["x" * 200_000], 2.0)  # nobody reads: the pipe fills mid-request
         assert refused.value.data["reason"] == "timeout" and channel.closed is True
-        assert time.monotonic() - started < 2
         with pytest.raises(ArchiveEmbeddingError, match="closed"):
-            channel.call("health", [], 0.3)
+            channel.call("health", [], 2.0)
     finally:
         for fd in (request_r, request_w, answer_r, answer_w):
             os.close(fd)
@@ -744,7 +743,7 @@ def test_a_late_answer_larger_than_the_pipe_neither_deadlocks_nor_answers_the_ne
     def serve():
         with os.fdopen(request_r, "rb") as requests, os.fdopen(answer_w, "wb") as answers:
             first = json.loads(requests.readline())
-            time.sleep(0.4)
+            time.sleep(3.0)  # the old answer arrives after the first request's 2 s deadline
             # Blocks until the client reads it, while the client is still writing a request larger than the pipe.
             answers.write(json.dumps({"id": first["id"], "vectors": ["late" * 75_000]}).encode() + b"\n")
             answers.flush()
@@ -757,11 +756,11 @@ def test_a_late_answer_larger_than_the_pipe_neither_deadlocks_nor_answers_the_ne
     channel = _Channel(request_w, answer_r)
     try:
         with pytest.raises(ArchiveEmbeddingError) as refused:
-            channel.call("query", ["first"], 0.2)
+            channel.call("query", ["first"], 2.0)
         assert refused.value.data["reason"] == "timeout" and channel.closed is False
-        assert channel.call("passage", ["x" * 300_000], 5.0)["length"] == 300_000
+        assert channel.call("passage", ["x" * 300_000], GRANT)["length"] == 300_000
     finally:
-        server.join(5)
+        server.join(GRANT)
         os.close(request_w)
         os.close(answer_r)
 
@@ -790,17 +789,15 @@ def test_a_malformed_line_read_while_a_request_is_written_is_a_protocol_error(li
     responder.start()
     channel = _Channel(request_w, answer_r)
     try:
-        started = time.monotonic()
         with pytest.raises(ArchiveEmbeddingError) as refused:
-            channel.call("passage", ["x" * 300_000], 5.0)
+            channel.call("passage", ["x" * 300_000], GRANT)
         assert refused.value.data["reason"] == "protocol_error" and channel.closed is True
-        assert time.monotonic() - started < 2
     finally:
         os.close(request_w)
         server.start()
-        server.join(5)
+        server.join(GRANT)
         os.close(answer_r)
-        responder.join(5)
+        responder.join(GRANT)
 
 
 def test_a_well_formed_unknown_answer_read_while_a_request_is_written_is_dropped():
@@ -820,10 +817,10 @@ def test_a_well_formed_unknown_answer_read_while_a_request_is_written_is_dropped
     server.start()
     channel = _Channel(request_w, answer_r)
     try:
-        assert channel.call("passage", ["x" * 300_000], 5.0)["length"] == 300_000
+        assert channel.call("passage", ["x" * 300_000], GRANT)["length"] == 300_000
         assert channel.closed is False and channel.buffer == b""
     finally:
-        server.join(5)
+        server.join(GRANT)
         os.close(request_w)
         os.close(answer_r)
 

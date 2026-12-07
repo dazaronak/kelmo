@@ -265,10 +265,12 @@ def test_a_failed_note_is_counted_and_its_age_reported(tmp_path):
         service.journal.stage(stopped['id'], 'failed', terminal=True, error_code='E_PROPOSAL')
         service.capture('Waiting evidence.', 'waiting.md', 'lead')
         journal = Config.load(root).internal('.state/journal.sqlite3')
-    assert _failed_notes(journal) == {'count': 1, 'oldest_seconds': pytest.approx(0, abs=60)}
     import time
-    aged = _failed_notes(journal, clock=lambda: time.time() + 7200)
-    assert aged['count'] == 1 and 7140 < aged['oldest_seconds'] < 7260
+    observed_at = time.time()
+    recent = _failed_notes(journal, clock=lambda: observed_at)
+    assert recent == {'count': 1, 'oldest_seconds': pytest.approx(0, abs=60)}
+    aged = _failed_notes(journal, clock=lambda: observed_at + 7200)
+    assert aged['count'] == 1 and 7200 <= aged['oldest_seconds'] < 7260
     assert _age_text(7200) == '2.0 hours' and _age_text(90) == '1 minutes'
     with patch('kelmo.store.memory.embed.embed', return_value=bytes(1536)), \
             patch('kelmo.doctor._failed_notes', return_value={'count': 9, 'oldest_seconds': 172800.0}):

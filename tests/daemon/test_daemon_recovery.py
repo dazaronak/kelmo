@@ -1,8 +1,11 @@
 """What happens when a core dies, freezes or grows: replay by class, restarts, heartbeats, memory"""
 import subprocess
-import time
 
 from daemon_harness import KELMOD, error_of, wait_for
+
+# A missed-heartbeat recovery has a 3 s signal window and a 20 s observation window; a lost core cannot answer the
+# request's 120 s deadline instead.
+SEPARATE = 20.0
 
 
 def deliveries(daemon):
@@ -93,15 +96,13 @@ def test_an_error_that_stops_kelmod_before_it_serves_is_written_without_a_time(s
 
 
 def test_a_frozen_core_is_killed_after_missed_heartbeats_and_restarted(start):
-    daemon = start(heartbeat_ms=100, heartbeat_misses=3)
+    daemon = start(heartbeat_ms=1000, heartbeat_misses=3)
     old_pid = daemon.core()["pid"]
     client = daemon.client()
-    began = time.monotonic()
-    error = error_of(client.reply(client.call("state.freeze", {}, deadline_ms=10000))[0])
+    call_id = client.call("state.freeze", {}, deadline_ms=120000)
+    error = error_of(client.reply(call_id, timeout=SEPARATE)[0])
     assert error["code"] == "E_CORE_RESTARTED"
-    # The missed heartbeats end the call; its 10 s deadline is the bound this must beat.
-    assert time.monotonic() - began < 5
-    wait_for(lambda: daemon.settled(restarts=1), what="the frozen core restarted")
+    wait_for(lambda: daemon.settled(restarts=1), timeout=SEPARATE, what="the frozen core restarted")
     assert daemon.core()["pid"] != old_pid
     assert client.reply(client.call("state.echo", {}))[0]["ok"] is True
 
@@ -111,7 +112,7 @@ def test_soft_budget_sends_admin_trim_to_the_core(start):
     client = daemon.client()
     header, _ = client.reply(client.call("state.alloc", {"mb": 100}))
     assert header["ok"] is True
-    wait_for(lambda: daemon.trims() >= 1, timeout=10, what="admin.trim reaching the core")
+    wait_for(lambda: daemon.trims() >= 1, timeout=30, what="admin.trim reaching the core")
     assert client.reply(client.call("state.echo", {}))[0]["ok"] is True
 
 
@@ -121,7 +122,7 @@ def test_hard_budget_kills_and_restarts_the_core(start):
     client = daemon.client()
     # Answered, or refused as restarted when the sample saw the budget first: both are correct.
     client.reply(client.call("state.alloc", {"mb": 200}))
-    wait_for(lambda: daemon.settled(restarts=1), timeout=15,
+    wait_for(lambda: daemon.settled(restarts=1), timeout=30,
              what="the core killed over its hard budget")
     assert daemon.core()["pid"] != old_pid
     assert client.reply(client.call("state.echo", {}))[0]["ok"] is True

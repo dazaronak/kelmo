@@ -13,6 +13,8 @@ from kelmo.core.jobs import DREAM_RETRY_SECONDS, Jobs
 
 START = 1_800_000_000
 DAY = 86400
+# Allow a loaded runner time to schedule the teller and its cleanup after the explicit lock release.
+GRANT = 10.0
 
 
 def recorder(tmp_path):
@@ -547,25 +549,38 @@ def test_a_hold_is_not_told_before_the_interval_even_on_the_next_days_daily_run(
     assert len(messages(tmp_path)) == 1, messages(tmp_path)
 
 
-def test_the_watch_file_is_changed_by_one_teller_at_a_time(tmp_path):
+def test_the_watch_file_is_changed_by_one_teller_at_a_time(tmp_path, monkeypatch):
     # A failure told outside the Dreaming lock (before it was taken) and a pass's own outcome change the same
     # watch file: each read, send and write is done under the watch's own lock, one teller at a time.
     import fcntl
     import threading
-    import time
+    from pathlib import Path
 
     from kelmo.alerts import DreamWatch
     config = SimpleNamespace(state=tmp_path / '.state', alerts={'command': recorder(tmp_path), 'label': 'K'})
     config.state.mkdir()
     watch = DreamWatch.for_config(config)
-    with (config.state / 'dream-watch.lock').open('a') as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
-        teller = threading.Thread(target=watch.failed, args=('E_X', 'broke', START))
-        teller.start()
-        time.sleep(0.5)
-        assert messages(tmp_path) == [], messages(tmp_path)
-        fcntl.flock(held, fcntl.LOCK_UN)
-    teller.join(10)
+    waiting_for_lock = threading.Event()
+    lock_path = config.state / 'dream-watch.lock'
+    flock = fcntl.flock
+
+    def observe_lock_attempt(lock, operation):
+        if Path(lock.name) == lock_path and operation & fcntl.LOCK_EX:
+            waiting_for_lock.set()
+        return flock(lock, operation)
+
+    monkeypatch.setattr(fcntl, 'flock', observe_lock_attempt)
+    teller = threading.Thread(target=watch.failed, args=('E_X', 'broke', START))
+    try:
+        with (config.state / 'dream-watch.lock').open('a') as held:
+            flock(held, fcntl.LOCK_EX)
+            teller.start()
+            assert waiting_for_lock.wait(GRANT), 'the teller never tried to take the watch lock'
+            assert messages(tmp_path) == [], messages(tmp_path)
+    finally:
+        if teller.ident is not None:
+            teller.join(GRANT)
+    assert not teller.is_alive(), 'the teller did not finish after the watch lock was released'
     assert len(messages(tmp_path)) == 1, messages(tmp_path)
 
 

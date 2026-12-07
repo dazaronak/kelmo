@@ -9,6 +9,11 @@ from kelmo.client import Unbound
 from kelmo.errors import KelmoError
 from test_hot_set_retention import BINDING, DAY, Client, _old_set, _sets
 
+# The shared lock stays held for 60 s; the event guard gives the sweep 10 s to reach its lock attempt.
+GRANT = 10.0
+HOLD = 60.0
+SEPARATE = 20.0
+
 
 def _age(path, days):
     stamp = time.time() - days * DAY
@@ -80,8 +85,10 @@ def test_a_cached_context_removed_while_it_is_read_is_no_cached_generation(tmp_p
 
 
 def test_a_sweep_waits_for_an_offline_delivery_that_is_reading_its_cache(tmp_path, monkeypatch):
-    """Another process's daily sweep must not remove the record and set a stale delivery is reading."""
+    """The reader holds the shared set lock for up to 60 s; the sweep must wait until the test releases it."""
+    import fcntl
     import threading
+    from pathlib import Path
 
     from kelmo import hub_delivery
     hot, cache = tmp_path / 'hot', tmp_path / 'cache'
@@ -93,15 +100,24 @@ def test_a_sweep_waits_for_an_offline_delivery_that_is_reading_its_cache(tmp_pat
     for index in range(1, 13):
         _old_set(hot, 100 + index, days=10 + index)
     (hot / '.pruned').unlink()
-    reading, go = threading.Event(), threading.Event()
+    reading, go, sweep_waiting = threading.Event(), threading.Event(), threading.Event()
     real = hub_delivery.read_set
+    flock = fcntl.flock
+    set_lock = hot / '.lock'
+
+    def observe_sweep_lock(lock, operation):
+        if Path(lock.name) == set_lock and operation & fcntl.LOCK_EX:
+            sweep_waiting.set()
+        return flock(lock, operation)
 
     def paused(root, name='current'):
         if name == first and not reading.is_set():
             reading.set()
-            go.wait(5)
+            if not go.wait(HOLD):
+                raise AssertionError('the test never released the cache reader')
         return real(root, name)
 
+    monkeypatch.setattr(fcntl, 'flock', observe_sweep_lock)
     monkeypatch.setattr(hub_delivery, 'read_set', paused)
     answers = {}
 
@@ -118,12 +134,17 @@ def test_a_sweep_waits_for_an_offline_delivery_that_is_reading_its_cache(tmp_pat
 
     threads = [threading.Thread(target=offline)]
     threads[0].start()
-    assert reading.wait(5)
-    threads.append(threading.Thread(target=sweep))
-    threads[1].start()
-    time.sleep(0.5)
-    go.set()
-    for thread in threads:
-        thread.join(10)
+    try:
+        assert reading.wait(GRANT), 'the offline delivery never started reading its cache'
+        threads.append(threading.Thread(target=sweep))
+        threads[1].start()
+        assert sweep_waiting.wait(GRANT), 'the retention sweep never tried to take the set lock'
+        assert record.exists() and first in _sets(hot), 'the set was removed while the reader still held its lock'
+    finally:
+        go.set()
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(SEPARATE)
+    assert all(not thread.is_alive() for thread in threads), 'a cache read or sweep did not finish after release'
     assert isinstance(answers['reader'], dict) and answers['reader']['freshness'] == 'stale', answers['reader']
     assert record.exists() and first in _sets(hot), 'the sweep removed what a delivery had just used'

@@ -20,6 +20,9 @@ from test_action_state import world_factory as world_factory  # noqa: F401
 from test_shared_context import shared as shared  # noqa: F401
 
 NATIVE = os.environ.get('KELMO_NATIVE_ISOLATION') == '1'
+# Idle limits are tested at 2 s; GRANT is the room a loaded runner gets past them, SEPARATE bounds each step waited for.
+GRANT = 20.0
+SEPARATE = 20.0
 
 
 def test_client_probe_checks_current_authority_without_flushing(shared):
@@ -355,39 +358,121 @@ def _worker_startup(shared, idle_seconds):
 def test_an_idle_worker_exits_on_its_own_without_reading(shared):
     """An idle session's worker frees its archive connection and tokenizer; the parent restarts it on demand."""
     from kelmo.server import ARCHIVE_IDLE_EXIT, archive_worker_main, encode_frame
+    idle_seconds = 2.0
     read_end, write_end = os.pipe()
-    os.write(write_end, encode_frame(_worker_startup(shared, 0.2)))
+    os.write(write_end, encode_frame(_worker_startup(shared, idle_seconds)))
     stdout = io.BytesIO()
     started = time.monotonic()
+    outcome, failures = [], []
+    finished = threading.Event()
+
+    def run_worker():
+        try:
+            with os.fdopen(read_end, 'rb') as stdin:
+                outcome.append(archive_worker_main(stdin, stdout, confined=False))
+        except BaseException as error:  # noqa: BLE001 - captured so the worker thread always joins
+            failures.append(error)
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=run_worker)
+    worker.start()
     try:
-        with os.fdopen(read_end, 'rb') as stdin:
-            assert archive_worker_main(stdin, stdout, confined=False) == ARCHIVE_IDLE_EXIT
+        assert finished.wait(GRANT), 'the worker did not exit on its 2 s idle limit'
+        assert time.monotonic() - started >= idle_seconds, 'the worker exited before its idle limit'
     finally:
         os.close(write_end)
-    assert 0.2 <= time.monotonic() - started < 5
+        worker.join(SEPARATE)
+    assert not worker.is_alive() and not failures, failures
+    assert outcome == [ARCHIVE_IDLE_EXIT]
     assert [json.loads(line) for line in stdout.getvalue().splitlines()] == [{'ready': True, 'confined': False}]
 
 
-def test_an_idle_limit_keeps_serving_frames_that_arrive_in_time(shared):
-    from kelmo.server import ARCHIVE_IDLE_EXIT, archive_worker_main, encode_frame
+def test_an_idle_limit_keeps_serving_frames_that_arrive_in_time(shared, monkeypatch):
+    """Each frame arrives 0.5 s into a 2 s idle wait; eight of them span 4 s, so a limit that is not started over at
+    each frame exits before the last one. After the last frame the worker leaves on its own."""
+    from kelmo import server
+    idle_limit, frame_gap, frames = 2.0, 0.5, 8
     read_end, write_end = os.pipe()
-    os.write(write_end, encode_frame(_worker_startup(shared, 0.5)))
+    os.write(write_end, server.encode_frame(_worker_startup(shared, idle_limit)))
     stdout = io.BytesIO()
+    counts = {'selects': 0, 'replies': 0}
+    condition = threading.Condition()
+    sender_errors, outcome, failures = [], [], []
+    finished = threading.Event()
+    real_selector = server.selectors.DefaultSelector
+    real_write_frame = server.write_frame
 
-    def parent():
-        for _ in range(3):
-            time.sleep(0.2)
-            os.write(write_end, encode_frame({'method': 'counts', 'args': {}}))
-    sender = threading.Thread(target=parent)
+    class ObservedSelector:
+        """The worker's selector, counting each wait for the next frame."""
+
+        def __init__(self):
+            self.selector = real_selector()
+
+        def __enter__(self):
+            self.selector.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.selector.__exit__(*args)
+
+        def register(self, *args, **kwargs):
+            return self.selector.register(*args, **kwargs)
+
+        def select(self, *args, **kwargs):
+            with condition:
+                counts['selects'] += 1
+                condition.notify_all()
+            return self.selector.select(*args, **kwargs)
+
+    def observed_write_frame(stream, frame):
+        result = real_write_frame(stream, frame)
+        with condition:
+            counts['replies'] += 1
+            condition.notify_all()
+        return result
+
+    def wait_for_count(name, value):
+        with condition:
+            if not condition.wait_for(lambda: counts[name] >= value, timeout=SEPARATE):
+                raise AssertionError(f'the worker did not reach {name} {value}')
+
+    def send_frames():
+        try:
+            for index in range(frames):
+                wait_for_count('selects', index + 1)  # the worker waits for this frame
+                time.sleep(frame_gap)
+                os.write(write_end, server.encode_frame({'method': 'counts', 'args': {}}))
+                wait_for_count('replies', index + 2)  # the startup reply comes first
+        except BaseException as error:  # noqa: BLE001 - surfaced by the test after the worker exits
+            sender_errors.append(error)
+
+    def run_worker():
+        try:
+            with os.fdopen(read_end, 'rb') as stdin:
+                outcome.append(server.archive_worker_main(stdin, stdout, confined=False))
+        except BaseException as error:  # noqa: BLE001 - captured so the worker thread always joins
+            failures.append(error)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(server.selectors, 'DefaultSelector', ObservedSelector)
+    monkeypatch.setattr(server, 'write_frame', observed_write_frame)
+    sender = threading.Thread(target=send_frames)
+    worker = threading.Thread(target=run_worker)
+    worker.start()
     sender.start()
     try:
-        with os.fdopen(read_end, 'rb') as stdin:
-            assert archive_worker_main(stdin, stdout, confined=False) == ARCHIVE_IDLE_EXIT
+        assert finished.wait(frames * frame_gap + idle_limit + GRANT), 'the worker never left on its idle limit'
     finally:
-        sender.join()
+        sender.join(SEPARATE)
         os.close(write_end)
+        worker.join(SEPARATE)
+    assert not sender.is_alive() and sender_errors == [], sender_errors
+    assert not worker.is_alive() and failures == [], failures
+    assert outcome == [server.ARCHIVE_IDLE_EXIT], outcome
     replies = [json.loads(line) for line in stdout.getvalue().splitlines()]
-    assert len(replies) == 4 and all('result' in reply for reply in replies[1:])
+    assert len(replies) == frames + 1 and all('result' in reply for reply in replies[1:]), replies
 
 
 @pytest.mark.parametrize('idle_seconds', [0, -1, True, '60', [60]])
@@ -639,19 +724,31 @@ def test_a_frame_that_meets_an_idle_exit_runs_once_on_a_new_process(shared, tmp_
     """The worker left idle as the frame was written: its exit code proves it read nothing, so the frame is
     sent again to a new process, which keeps the broker channel."""
     import subprocess
+    from daemon_harness import wait_for
     from kelmo.server import ARCHIVE_IDLE_EXIT, ArchiveProcess, _Pipe
     log = tmp_path / 'frames.log'
     echo, started = _echo_archive(tmp_path, log)
-    leaving = subprocess.Popen([sys.executable, '-c', f'import sys, time; time.sleep(0.3); sys.exit({ARCHIVE_IDLE_EXIT})'],
+    ready = tmp_path / 'idle-ready'
+    script = ('import select, sys\n'
+              f'open({str(ready)!r}, "w").close()\n'
+              'select.select([sys.stdin.buffer], [], [])\n'
+              f'sys.exit({ARCHIVE_IDLE_EXIT})\n')
+    leaving = subprocess.Popen([sys.executable, '-c', script],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    (tmp_path / 'scratch-idle').mkdir()
-    archive = ArchiveProcess(_Pipe(leaving, tmp_path / 'scratch-idle'), shared.hub.profile.bindings,
-                             {'mode': 'confined'}, restart=echo)
+    archive = None
     try:
+        wait_for(ready.exists, timeout=SEPARATE, what='the idle worker to begin waiting for its first frame')
+        (tmp_path / 'scratch-idle').mkdir()
+        archive = ArchiveProcess(_Pipe(leaving, tmp_path / 'scratch-idle'), shared.hub.profile.bindings,
+                                 {'mode': 'confined'}, restart=echo)
         assert archive._call('first') == 'first'
         assert [item['uncertain'] for item in started] == [False]
     finally:
-        archive.close()
+        if archive is not None:
+            archive.close()
+        else:
+            leaving.kill()
+            leaving.wait(timeout=SEPARATE)
     assert _received(log) == ['first']
 
 

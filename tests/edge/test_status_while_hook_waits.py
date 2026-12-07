@@ -3,8 +3,10 @@ status failed), and never goes ahead of the queued hook.
 
 A waiter is known to be queued through a hook on the condition's `wait`, not by sleeping."""
 import threading
-import time
 from types import SimpleNamespace
+
+# A stuck reader fails within GRANT while the owner stays held by the test.
+GRANT = 10.0
 
 
 def queued(lock, monkeypatch):
@@ -21,11 +23,11 @@ def queued(lock, monkeypatch):
 
 
 def hook_in_thread(lock):
-    """An urgent caller (a hook) that waits up to 10 s for the lock and gives it back; `wait()` says if it got it."""
+    """An urgent caller (a hook) that waits up to GRANT for the lock and gives it back; `wait()` says if it got it."""
     got = []
 
     def run():
-        if lock.acquire(timeout=10, urgent=True):
+        if lock.acquire(timeout=GRANT, urgent=True):
             got.append(True)
             lock.release()
 
@@ -33,7 +35,7 @@ def hook_in_thread(lock):
     thread.start()
 
     def wait():
-        thread.join(10)
+        thread.join(GRANT)
         assert not thread.is_alive(), 'the hook is still waiting'
         return bool(got)
 
@@ -62,13 +64,14 @@ def test_status_answers_at_once_and_says_busy_while_a_hook_waits(edge, monkeypat
     core._owner.acquire()  # an ordinary caller holds the outbox
     try:
         hook = hook_in_thread(core._owner)
-        assert arrived.acquire(timeout=5)
+        assert arrived.acquire(timeout=GRANT)
         answers = []
         reader = threading.Thread(target=lambda: answers.append(core.status()), daemon=True)  # the frame reader
-        start = time.monotonic()
         reader.start()
-        reader.join(5)
-        assert time.monotonic() - start < 1, 'status waited for the outbox'
+        reader.join(GRANT)
+        assert not reader.is_alive(), 'status waited for the outbox'
+        assert not arrived.acquire(blocking=False), 'status queued for the outbox behind the hook'
+        assert answers, 'status returned no answer'
         assert answers[0]['outbox'] == {'busy': True}
     finally:
         core._owner.release()

@@ -33,8 +33,11 @@ def test_two_hundred_clients_keep_kelmod_memory_flat(start):
     for thread in threads:
         thread.start()
     samples = []
-    while time.monotonic() - began < seconds:
-        samples.append((time.monotonic() - began, daemon.own_memory()))
+    while True:
+        elapsed = time.monotonic() - began
+        samples.append((elapsed, daemon.own_memory()))
+        if elapsed >= seconds:
+            break
         time.sleep(1)
     for thread in threads:
         thread.join()

@@ -1,5 +1,4 @@
 import json
-import time
 import pytest
 from kelmo.config import Config
 from kelmo.errors import KelmoError
@@ -120,6 +119,8 @@ def test_a_record_forgotten_after_cutover_makes_the_rollback_check_refuse(cutove
 
 
 def test_a_record_forgotten_before_cutover_leaves_the_store_untouched(tmp_path, monkeypatch, capsys):
+    from datetime import UTC, datetime, timedelta
+
     for key, value in {'GIT_AUTHOR_NAME': 'S', 'GIT_COMMITTER_NAME': 'S', 'GIT_AUTHOR_EMAIL': 's@example.invalid',
                        'GIT_COMMITTER_EMAIL': 's@example.invalid', 'GIT_CONFIG_NOSYSTEM': '1',
                        'GIT_CONFIG_GLOBAL': '/dev/null'}.items():
@@ -131,8 +132,9 @@ def test_a_record_forgotten_before_cutover_leaves_the_store_untouched(tmp_path, 
     with Service(old) as service:
         operation = service.run(service.capture('Evidence forgotten before the move.', 'one.md', 'implementer')['id'])
         service.forget(operation['archive_id'])
-    # A cutover's `marked_at` has whole seconds; a forget in the same second counts as after it (the safe side).
-    time.sleep(1.1)
+    # `marked_at` has whole seconds, so inject a cutover after the forgotten marker instead of waiting for a
+    # wall-clock second boundary.
+    marked_after_forget = datetime.now(UTC) + timedelta(days=1)
     config = Config.load(old)
     sources = {'archive': {'kind': 'sqlite', 'path': config.archive},
                'journal': {'kind': 'sqlite', 'path': config.state / 'journal.sqlite3'},
@@ -142,7 +144,9 @@ def test_a_record_forgotten_before_cutover_leaves_the_store_untouched(tmp_path, 
     roots = {name: tmp_path / 'new' / name for name in ('state_root', 'archive_root', 'knowledge_git_root')}
     snap.import_snapshot(tmp_path / 'snap', ctl, archive='archive', journal='journal', vault='vault', roots=roots,
                          authority_id=config.vault_id, label=config.label)
-    snap.mark_cutover(ctl)
+    with monkeypatch.context() as cutover_clock:
+        cutover_clock.setattr(snap, '_now', lambda: marked_after_forget.isoformat(timespec='seconds'))
+        snap.mark_cutover(ctl)
 
     code, answer = snapshot_cli(capsys, ctl, 'rollback-check')
     assert code == 0, answer

@@ -1,6 +1,7 @@
 """A state core told to stop: a job's model call ends at once, the job ends as stopped with nothing held and
 nothing charged, and a recycle request is declined while a job runs and closes the gate when none does."""
 import os
+import signal
 import sys
 import threading
 import time
@@ -15,6 +16,11 @@ from kelmo.core.jobs import RECYCLE_GATE_SECONDS
 from kelmo.daemon import execute
 from kelmo.errors import KelmoError, Stopping
 
+# The stop must finish while a subprocess can remain held for 60 s; SEPARATE is cleanup slack only.
+GRANT = 10.0
+HOLD = 60.0
+SEPARATE = 20.0
+
 
 def alive(pid):
     try:
@@ -26,10 +32,11 @@ def alive(pid):
 
 def test_a_stop_ends_a_jobs_model_call_and_the_job_ends_stopped_with_its_claim_released(
         world_factory, core_factory, tmp_path, monkeypatch):
+    """The 60 s executor hold leaves 10 s for a stop that must end the call immediately."""
     core = core_factory(world_factory().root)
     operation = core.storage.write(lambda writer: writer.capture(
         'Claimed by a stopping job.', 'stopping.md', role='implementer')['id'])
-    argv = slow_executor(tmp_path, seconds=60)
+    argv = slow_executor(tmp_path, seconds=HOLD)
     tokens, results = [], []
 
     def graph(options):
@@ -42,29 +49,41 @@ def test_a_stop_ends_a_jobs_model_call_and_the_job_ends_stopped_with_its_claim_r
     thread = threading.Thread(target=lambda: results.append(core.jobs.run('graph')))
     thread.start()
     marker = tmp_path / 'executor.pid'
-    wait_for(marker.exists, timeout=20, what='the model call to start')
-    pid = int(marker.read_text())
-    began = time.monotonic()
-    core.begin_stop()
-    thread.join(20)
-    assert not thread.is_alive()
-    assert time.monotonic() - began < 10, 'the model call ends at once, not at its timeout'
+    pid = None
+    try:
+        wait_for(marker.exists, timeout=SEPARATE, what='the model call to start')
+        pid = int(marker.read_text())
+        core.begin_stop()
+        thread.join(GRANT)
+        assert not thread.is_alive(), 'the stop waited for the held 60 s model call'
+    finally:
+        core.begin_stop()
+        if pid is not None and alive(pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        thread.join(SEPARATE)
     assert results == [{'state': 'stopped'}]
     assert core.jobs.last['graph']['state'] == 'stopped'
     assert 'graph' not in core.jobs.last_failure
     assert claim_rows(core, tokens[0]) == 0
-    wait_for(lambda: not alive(pid), timeout=10, what='the executor to be killed')
+    wait_for(lambda: not alive(pid), timeout=SEPARATE, what='the executor to be killed')
 
 
 def test_a_stop_ends_a_model_call_whose_provider_closed_its_output_and_kept_running(tmp_path):
-    """The stop is checked while the provider ends, not only while it writes."""
+    """The stop is checked while the provider has closed both output pipes and is blocked on a control pipe."""
+    import errno
     marker = tmp_path / 'quiet.pid'
+    control = tmp_path / 'quiet.control'
+    os.mkfifo(control)
     script = tmp_path / 'quiet_executor.py'
-    script.write_text('import os, sys, time\n'
+    script.write_text('import os, sys\n'
                       'sys.stdin.read()\n'
-                      f'open({str(marker)!r}, "w").write(str(os.getpid()))\n'
                       'os.close(1); os.close(2)\n'
-                      'time.sleep(60)\n')
+                      f'open({str(marker)!r}, "w").write(str(os.getpid()))\n'
+                      f'with open({str(control)!r}, "rb", buffering=0) as wait:\n'
+                      '    wait.read(1)\n')
     failures = []
 
     def call():
@@ -75,16 +94,37 @@ def test_a_stop_ends_a_model_call_whose_provider_closed_its_output_and_kept_runn
 
     thread = threading.Thread(target=call)
     thread.start()
-    wait_for(marker.exists, timeout=20, what='the provider to close its output')
-    pid = int(marker.read_text())
-    time.sleep(0.3)  # past the end of its output
-    began = time.monotonic()
-    stopping.request()
-    thread.join(20)
-    assert not thread.is_alive()
-    assert time.monotonic() - began < 5, 'the call ends at the stop, not at its timeout'
+    pid = None
+    control_fd = None
+
+    def open_control_when_ready():
+        try:
+            return os.open(control, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as error:
+            if error.errno == errno.ENXIO:
+                return None
+            raise
+
+    try:
+        wait_for(marker.exists, timeout=SEPARATE, what='the provider to close its output')
+        pid = int(marker.read_text())
+        control_fd = wait_for(open_control_when_ready, timeout=SEPARATE,
+                              what='the provider to wait on its control pipe')
+        stopping.request()
+        thread.join(GRANT)
+        assert not thread.is_alive(), 'the stop waited for the held 60 s provider'
+    finally:
+        stopping.request()
+        if control_fd is not None:
+            os.close(control_fd)
+        if pid is not None and alive(pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        thread.join(SEPARATE)
     assert len(failures) == 1 and isinstance(failures[0], Stopping)
-    wait_for(lambda: not alive(pid), timeout=10, what='the provider to be killed')
+    wait_for(lambda: not alive(pid), timeout=SEPARATE, what='the provider to be killed')
 
 
 def test_no_job_starts_once_the_stop_is_requested(world_factory, core_factory):
@@ -97,23 +137,24 @@ def test_no_job_starts_once_the_stop_is_requested(world_factory, core_factory):
 
 
 def test_recycle_is_declined_while_a_job_runs(world_factory, core_factory, monkeypatch):
+    """The release event keeps the job active until after the recycle request is checked."""
     core = core_factory(world_factory().root)
     started, release = threading.Event(), threading.Event()
 
     def graph(options):
         started.set()
-        release.wait(10)
+        release.wait(HOLD)
         return {}
 
     monkeypatch.setattr(core.jobs, '_graph', graph)
     thread = threading.Thread(target=core.jobs.run, args=('graph',))
     thread.start()
     try:
-        assert started.wait(10)
+        assert started.wait(SEPARATE)
         assert core.recycle() == ['graph']
     finally:
         release.set()
-        thread.join(10)
+        thread.join(SEPARATE)
     # Declined, so nothing was gated: the next job starts.
     monkeypatch.setattr(core.jobs, '_graph', lambda options: 'again')
     assert core.jobs.run('graph') == 'again'

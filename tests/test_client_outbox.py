@@ -695,7 +695,6 @@ def test_flush_is_serialized_across_processes(shared):
 
 
 def test_session_start_has_one_deadline_and_falls_back_to_the_labelled_cache(shared, monkeypatch):
-    import time
     from kelmo import client as module
     from kelmo.client import ClientService, hook
     # Claude Code's SessionStart hook timeout; the whole start must end before it.
@@ -703,10 +702,11 @@ def test_session_start_has_one_deadline_and_falls_back_to_the_labelled_cache(sha
     client = shared.client()
     client.context(str(shared.app))
     attempts = []
+    now = [0.0]
 
     def failing_launcher():
-        attempts.append(time.monotonic())
-        time.sleep(0.2)
+        attempts.append(now[0])
+        now[0] += 0.2
         from kelmo.errors import KelmoError
         raise KelmoError('E_TRANSPORT', 'Synthetic failing launcher.')
 
@@ -714,9 +714,11 @@ def test_session_start_has_one_deadline_and_falls_back_to_the_labelled_cache(sha
     client._factory = failing_launcher
     monkeypatch.setattr(module, 'START_DEADLINE_SECONDS', 5)
     ClientService(client).capture('Queued offline.', 'offline-start.md', idempotency_key='offline-start')
-    started = time.monotonic()
+    now[0] = 100.0
+    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
+    started = now[0]
     context = hook(client, 'start', {'cwd': str(shared.app)})['hookSpecificOutput']['additionalContext']
-    assert time.monotonic() - started < 5
+    assert now[0] - started < module.START_DEADLINE_SECONDS
     assert context.startswith('Kelmo HOT STALE CACHE (E_TRANSPORT)')
     assert len(attempts) == 2, 'one attempt for the capture, exactly one more for SessionStart'
     assert client.outbox.get('offline-start')['state'] == 'pending', 'a stale start never acknowledges a write'
@@ -905,16 +907,22 @@ def test_a_write_that_cannot_fit_one_frame_is_refused_before_it_is_queued(shared
 
 def test_session_start_keeps_time_for_the_cache_when_the_flush_lock_is_held(shared, monkeypatch):
     import fcntl
-    import time
     from kelmo import client as module
     client = shared.client()
     client.context(str(shared.app))
     monkeypatch.setattr(module, 'START_DEADLINE_SECONDS', 1.5)
+    now = [100.0]
+
+    def advance(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
+    monkeypatch.setattr(module.time, 'sleep', advance)
     with (client.profile.state / 'flush.lock').open('a') as other:
         fcntl.flock(other, fcntl.LOCK_EX)
-        started = time.monotonic()
+        started = now[0]
         context = module.hook(client, 'start', {'cwd': str(shared.app)})['hookSpecificOutput']['additionalContext']
-        elapsed = time.monotonic() - started
+        elapsed = now[0] - started
     assert context.startswith('Kelmo HOT STALE CACHE (E_BUSY)')
     assert elapsed < 1.5, 'the flush stopped a reserve early and the cache was emitted inside the deadline'
 
@@ -1483,13 +1491,17 @@ def test_two_resend_runs_at_once_send_a_note_once(tmp_path):
         first.enqueue('create', {'content': 'A note.', 'project': 'app'}, 'note')
         first.settle('note', 'refused', {'code': 'E_INPUT', 'message': 'no'})
         results, insert = {}, first._insert
+        beginning_write = threading.Event()
+        second.conn.set_trace_callback(
+            lambda statement: beginning_write.set()
+            if statement.upper() == 'BEGIN IMMEDIATE' else None)
 
         def insert_while_another_run_starts(op, args, key):
-            # The second run starts while the first holds the write lock, then the first inserts.
+            # The second run enters its write transaction while the first one holds the lock.
             results['thread'] = threading.Thread(
                 target=lambda: results.setdefault('second', second.resend(('E_INPUT',), apply=True)))
             results['thread'].start()
-            results['thread'].join(0.5)
+            assert beginning_write.wait(10), 'the second resend never attempted its write transaction'
             insert(op, args, key)
 
         first._insert = insert_while_another_run_starts

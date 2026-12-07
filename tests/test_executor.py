@@ -4,6 +4,13 @@ import json
 import sys
 
 
+# A provider starts a nested child before the executor timeout; the child stays for 60 s unless its whole group is
+# reaped. Event and exit checks get 10 s to observe process cleanup under load.
+GRANT = 10.0
+HOLD = 60.0
+OUTER_TIMEOUT = 5.0
+
+
 @pytest.mark.parametrize('provider', ['claude', 'codex'])
 def test_native_cli_adapter_decodes_actual_subprocess_output(tmp_path, monkeypatch, provider):
     from kelmo.executor import resolve
@@ -208,23 +215,31 @@ def test_resolve_propagates_timeout_to_provider_execute(monkeypatch, provider):
 
 
 def test_nested_provider_group_is_cleaned_before_outer_timeout(tmp_path):
-    import time
     from kelmo.errors import KelmoError
     from kelmo.executor import resolve
     marker = tmp_path / 'nested-child-survived'
-    child = f"import pathlib,time;time.sleep(0.8);pathlib.Path({str(marker)!r}).write_text('alive')"
+    provider_pid = tmp_path / 'provider.pid'
+    child_pid = tmp_path / 'child.pid'
+    child = (f"import os,pathlib,signal,time;pathlib.Path({str(child_pid)!r}).write_text(str(os.getpid()));"
+             "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+             f"time.sleep({HOLD});pathlib.Path({str(marker)!r}).write_text('alive')")
     provider = tmp_path / 'provider'
-    provider.write_text("#!/usr/bin/env python3\nimport subprocess,sys,time\n"
-                        f"subprocess.Popen([sys.executable,'-c',{child!r}])\n"
-                        "time.sleep(30)\n")
+    provider.write_text("#!/usr/bin/env python3\nimport os,pathlib,subprocess,sys,time\n"
+                        f"pathlib.Path({str(provider_pid)!r}).write_text(str(os.getpid()))\n"
+                        f"p=subprocess.Popen([sys.executable,'-c',{child!r}])\n"
+                        f"time.sleep({HOLD})\n")
     provider.chmod(0o755)
-    with pytest.raises(KelmoError):
-        resolve('claude', 'synthetic', {}, executable=str(provider), timeout=0.2)
-    time.sleep(1)
-    assert not marker.exists()
+    try:
+        with pytest.raises(KelmoError):
+            resolve('claude', 'synthetic', {}, executable=str(provider), timeout=3.0)
+        assert child_pid.exists(), 'the nested provider never started its child'
+        assert gone(int(child_pid.read_text()), GRANT), 'the provider child outlived its timeout'
+        assert not marker.exists()
+    finally:
+        kill_group(provider_pid)
 
 
-def gone(pid, seconds):
+def gone(pid, seconds=GRANT):
     """Waits until process `pid` has ended, at most `seconds`; True when it has."""
     import os
     import time
@@ -238,19 +253,32 @@ def gone(pid, seconds):
     return False
 
 
+def kill_group(pid_file):
+    import os
+    import signal
+    try:
+        os.killpg(int(pid_file.read_text()), signal.SIGKILL)
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        pass
+
+
 def test_native_executor_sigterm_cleans_nested_provider_group(tmp_path):
     import os
+    import signal
     import subprocess
     import time
     marker = tmp_path / 'signal-child-survived'
     ready = tmp_path / 'child-ready'
-    # The child says it runs (with its pid) before anything else, then would write the marker if it outlived the stop.
-    child = (f"import os,pathlib,time;pathlib.Path({str(ready)!r}).write_text(str(os.getpid()));"
-             f"time.sleep(0.8);pathlib.Path({str(marker)!r}).write_text('alive')")
+    provider_pid = tmp_path / 'provider.pid'
+    # The child records its pid, ignores TERM and stays alive; a child left by the stop would write the marker later.
+    child = ("import os,pathlib,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+             f"pathlib.Path({str(ready)!r}).write_text(str(os.getpid()));time.sleep({HOLD});"
+             f"pathlib.Path({str(marker)!r}).write_text('alive')")
     provider = tmp_path / 'provider'
-    provider.write_text("#!/usr/bin/env python3\nimport subprocess,sys,time\n"
+    provider.write_text("#!/usr/bin/env python3\nimport os,pathlib,subprocess,sys,time\n"
+                        f"pathlib.Path({str(provider_pid)!r}).write_text(str(os.getpid()))\n"
                         f"subprocess.Popen([sys.executable,'-c',{child!r}])\n"
-                        "time.sleep(30)\n")
+                        f"time.sleep({HOLD})\n")
     provider.chmod(0o755)
     process = subprocess.Popen(
         [sys.executable, '-m', 'kelmo.cli', 'executor', '--provider', 'claude',
@@ -260,14 +288,14 @@ def test_native_executor_sigterm_cleans_nested_provider_group(tmp_path):
     try:
         process.stdin.write('{"task":"probe"}')
         process.stdin.close()
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + GRANT
         while not (ready.exists() and ready.read_text()) and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists() and ready.read_text(), 'the provider never started its child'
         child_pid = int(ready.read_text())
         process.terminate()
-        assert process.wait(timeout=2) != 0
-        assert gone(child_pid, 5), 'the child outlived the executor stop'
+        assert process.wait(timeout=GRANT) != 0
+        assert gone(child_pid, GRANT), 'the child outlived the executor stop'
         assert not marker.exists()
     finally:
         if process.poll() is None:
@@ -275,9 +303,10 @@ def test_native_executor_sigterm_cleans_nested_provider_group(tmp_path):
             process.wait()
         if child_pid is not None:
             try:
-                os.kill(child_pid, __import__('signal').SIGKILL)
+                os.kill(child_pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        kill_group(provider_pid)
 
 
 @pytest.mark.parametrize('signals', [('SIGHUP',), ('SIGTERM', 'SIGHUP')], ids=['hangup', 'term-then-hangup'])
@@ -289,12 +318,17 @@ def test_native_executor_hangup_cleans_nested_provider_group(tmp_path, signals):
     import time
     marker = tmp_path / 'hangup-child-survived'
     started = tmp_path / 'provider-started'
-    child = f"import pathlib,time;time.sleep(0.8);pathlib.Path({str(marker)!r}).write_text('alive')"
+    provider_pid = tmp_path / 'provider.pid'
+    child = (f"import os,pathlib,signal,time;pathlib.Path({str(started)!r}).write_text(str(os.getpid()));"
+             "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+             "signal.signal(signal.SIGHUP,signal.SIG_IGN);"
+             f"time.sleep({HOLD});pathlib.Path({str(marker)!r}).write_text('alive')")
     provider = tmp_path / 'provider'
-    provider.write_text("#!/usr/bin/env python3\nimport pathlib,subprocess,sys,time\n"
-                        f"pathlib.Path({str(started)!r}).write_text('ready')\n"
-                        f"subprocess.Popen([sys.executable,'-c',{child!r}])\n"
-                        "time.sleep(30)\n")
+    provider.write_text("#!/usr/bin/env python3\nimport os,pathlib,signal,subprocess,sys,time\n"
+                        "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
+                        f"pathlib.Path({str(provider_pid)!r}).write_text(str(os.getpid()))\n"
+                        f"p=subprocess.Popen([sys.executable,'-c',{child!r}])\n"
+                        f"time.sleep({HOLD})\n")
     provider.chmod(0o755)
     process = subprocess.Popen(
         [sys.executable, '-m', 'kelmo.cli', 'executor', '--provider', 'claude',
@@ -303,36 +337,42 @@ def test_native_executor_hangup_cleans_nested_provider_group(tmp_path, signals):
     try:
         process.stdin.write('{"task":"probe"}')
         process.stdin.close()
-        deadline = time.monotonic() + 2
-        while not started.exists() and time.monotonic() < deadline:
+        deadline = time.monotonic() + GRANT
+        while not (started.exists() and started.read_text()) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert started.exists()
+        assert started.exists() and started.read_text()
+        child_pid = int(started.read_text())
         for name in signals:
             process.send_signal(getattr(signals_module, name))
-        assert process.wait(timeout=2) != 0
-        time.sleep(1)
+        assert process.wait(timeout=GRANT) != 0
+        assert gone(child_pid, GRANT), 'the child outlived the executor hangup'
         assert not marker.exists()
     finally:
         if process.poll() is None:
             process.kill()
             process.wait()
+        kill_group(provider_pid)
 
 
 def test_outer_timeout_allows_native_wrapper_to_clean_nested_provider(tmp_path):
-    import time
     from pathlib import Path
     from kelmo.daemon import execute
     from kelmo.errors import KelmoError
     marker = tmp_path / 'outer-timeout-child-survived'
     started = tmp_path / 'outer-provider-started'
-    child = ("import pathlib,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+    provider_pid = tmp_path / 'provider.pid'
+    child_pid = tmp_path / 'child.pid'
+    child = (f"import os,pathlib,signal,time;pathlib.Path({str(child_pid)!r}).write_text(str(os.getpid()));"
              f"pathlib.Path({str(started)!r}).write_text('ready');"
-             f"time.sleep(3);pathlib.Path({str(marker)!r}).write_text('alive')")
+             "signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+             f"time.sleep({HOLD});"
+             f"pathlib.Path({str(marker)!r}).write_text('alive')")
     provider = tmp_path / 'provider'
-    provider.write_text("#!/usr/bin/env python3\nimport pathlib,signal,subprocess,sys,time\n"
+    provider.write_text("#!/usr/bin/env python3\nimport os,pathlib,signal,subprocess,sys,time\n"
                         "signal.signal(signal.SIGTERM,signal.SIG_IGN)\n"
-                        f"subprocess.Popen([sys.executable,'-c',{child!r}])\n"
-                        "time.sleep(30)\n")
+                        f"pathlib.Path({str(provider_pid)!r}).write_text(str(os.getpid()))\n"
+                        f"p=subprocess.Popen([sys.executable,'-c',{child!r}])\n"
+                        f"time.sleep({HOLD})\n")
     provider.chmod(0o755)
     source = Path(__file__).resolve().parents[1] / 'src'
     wrapper = (f"import sys;sys.path.insert(0,{str(source)!r})\n"
@@ -340,11 +380,14 @@ def test_outer_timeout_allows_native_wrapper_to_clean_nested_provider(tmp_path):
                f"resolve('claude','synthetic',{{'task':'probe'}},executable={str(provider)!r},timeout=30)\n")
     wrapper_path = tmp_path / 'native-wrapper.py'
     wrapper_path.write_text(wrapper)
-    with pytest.raises(KelmoError):
-        execute([sys.executable, str(wrapper_path)], {'task': 'probe'}, timeout=2)
-    assert started.exists()
-    time.sleep(3.2)
-    assert not marker.exists()
+    try:
+        with pytest.raises(KelmoError):
+            execute([sys.executable, str(wrapper_path)], {'task': 'probe'}, timeout=OUTER_TIMEOUT)
+        assert started.exists(), 'the nested provider never started its child'
+        assert gone(int(child_pid.read_text()), GRANT), 'the nested child outlived the outer timeout'
+        assert not marker.exists()
+    finally:
+        kill_group(provider_pid)
 
 
 def test_executor_exit_reason_keeps_the_executors_own_words():

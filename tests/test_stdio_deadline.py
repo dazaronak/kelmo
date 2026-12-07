@@ -3,7 +3,7 @@ Late: nothing reached the server, so a queued write counts no attempt and keeps 
 
 import os
 import sys
-import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,9 +11,9 @@ from kelmo import client as client_module
 from kelmo.client import Late, StdioChannel
 
 
-def _silent():
+def _silent(timeout=2.0):
     """A server that never reads its standard input."""
-    return StdioChannel([sys.executable, '-c', 'import time; time.sleep(30)'], timeout=0.4)
+    return StdioChannel([sys.executable, '-c', 'import time; time.sleep(30)'], timeout=timeout)
 
 
 def _fill(channel):
@@ -38,20 +38,30 @@ def test_a_request_whose_pipe_stays_full_past_its_deadline_is_late():
 
 
 def test_a_request_whose_encoding_outlasts_its_deadline_sends_nothing(monkeypatch):
-    channel = _silent()
+    channel = _silent(timeout=2.0)
+    now = [100.0]
     real = client_module.encode_frame
 
     def slow(frame):
-        time.sleep(0.6)  # past the request's 0.4 s
+        now[0] += 3.0  # encoding moves the injected clock past the request's deadline
         return real(frame)
 
+    writes = []
+    real_write = os.write
+
+    def observe_write(descriptor, data):
+        if descriptor == channel.process.stdin.fileno():
+            writes.append(bytes(data))
+        return real_write(descriptor, data)
+
+    monkeypatch.setattr(client_module, 'time', SimpleNamespace(monotonic=lambda: now[0]))
     monkeypatch.setattr(client_module, 'encode_frame', slow)
+    monkeypatch.setattr(client_module.os, 'write', observe_write)
     try:
-        started = time.monotonic()
         with pytest.raises(Exception) as raised:
             channel.request({'protocol': client_module.PROTOCOL, 'request_id': 'r2', 'op': 'status', 'args': {}})
-        took = time.monotonic() - started
-        assert isinstance(raised.value, Late), f'{raised.value!r} after {took:.2f} s'
+        assert isinstance(raised.value, Late), repr(raised.value)
+        assert writes == [], 'the expired request wrote bytes to the pipe'
     finally:
         channel.grace = 0
         channel.close()

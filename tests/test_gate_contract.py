@@ -65,11 +65,13 @@ def names_a_shell(path):
 
 
 def shell_files():
-    """Every file under this folder whose first line names a shell, dot-directories left alone."""
+    """Every file under this folder whose first line names a shell, dot-directories left alone, and the git-ignored
+    `_docs` and `_worktrees` (other checkouts of this repository, each with its own copy of every file)."""
     return [str(path.relative_to(FOLDER)) for path in sorted(FOLDER.rglob('*'))
             if path.is_file()
             and not any(part.startswith('.') for part in path.relative_to(FOLDER).parts)
             and not path.is_relative_to(FOLDER / '_docs')
+            and not path.is_relative_to(FOLDER / '_worktrees')
             and names_a_shell(path)]
 
 
@@ -367,7 +369,7 @@ class TheBundledRunner(unittest.TestCase):
             go = Path(scratch) / 'go'
             child = ('import pathlib, sys, time\n'
                      'print("progress: shard 1 of 2 ended", flush=True)\n'
-                     'end = time.monotonic() + 10\n'
+                     'end = time.monotonic() + 120\n'
                      'while not pathlib.Path(%r).exists() and time.monotonic() < end:\n'
                      '    time.sleep(0.02)\n'
                      'print("2 passed, 0 failed")\n' % str(go))
@@ -379,12 +381,14 @@ class TheBundledRunner(unittest.TestCase):
             with redirect_stdout(stream):
                 running = threading.Thread(target=self.runner.run_runner, args=(entry, FOLDER, {}, report))
                 running.start()
-                end = time.monotonic() + 5
+                # The child waits for `go` up to 2 minutes, so the line can only show this early if it is echoed
+                # while the runner runs; 30 s covers starting the child's interpreter on a loaded runner.
+                end = time.monotonic() + 30
                 while 'progress: shard 1 of 2 ended' not in stream.getvalue() and time.monotonic() < end:
                     time.sleep(0.02)
                 shown_while_running = 'progress: shard 1 of 2 ended' in stream.getvalue()
                 go.touch()
-                running.join(15)
+                running.join(150)
             self.assertTrue(shown_while_running, stream.getvalue())
             self.assertEqual((1, 0), (report.n_pass, report.n_fail), stream.getvalue())
 

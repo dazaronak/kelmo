@@ -93,7 +93,7 @@ class UserLauncherTests(unittest.TestCase):
                                  env=env, text=True)
         os.close(slave)
         os.write(master, b'\n')
-        out, err = child.communicate(timeout=60)
+        out, err = child.communicate(timeout=180)  # seconds when idle; the limit only stops a hang
         os.close(master)
         self.assertEqual(child.returncode, 0, out + err)
         self.assertIn(f'Vault directory [{self.vault}]:', err)

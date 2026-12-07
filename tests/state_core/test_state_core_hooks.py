@@ -16,6 +16,10 @@ from test_state_core_kelmod import state_spec
 from kelmo.core.context import Context
 from kelmo.session_control import configure
 
+# These waits only allow worker startup or cleanup; the deadline arithmetic below uses a fake clock.
+GRANT = 20.0
+HOLD = 60.0
+
 SESSION_TABLES = ('sessions', 'session_snapshots', 'session_jobs', 'session_native_events')
 
 
@@ -56,6 +60,19 @@ def session_rows(core):
 def capture_frame(order):
     return json.dumps({'action': 'session-stop', 'payload': {'order': order},
                        'context': {'provider': 'claude', 'internal_job': True}})
+
+
+class FakeClock:
+    def __init__(self, value=100.0):
+        self.value = value
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.value
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.value += seconds
 
 
 def test_kelmod_answers_a_session_start_through_the_state_core(world_factory, tmp_path):
@@ -132,16 +149,16 @@ def test_spooled_hooks_are_ingested_oldest_first_and_unreadable_frames_are_renam
         '00000000000000000002-101.bad', '00000000000000000003-101.bad']
 
 
-def test_a_session_end_that_waited_for_the_baton_still_ends_inside_its_deadline(world_factory, core_factory, tmp_path):
-    """The hook's deadline runs from its call, not from the moment the writer becomes free: a session end that
-    waited for the baton has less time left to try a busy journal again."""
-    import sqlite3
+def test_a_session_end_that_waited_for_the_baton_still_ends_inside_its_deadline(
+        world_factory, core_factory, tmp_path, monkeypatch):
+    """Six seconds waiting leaves 1.5 s; a 0.9 s busy attempt then leaves too little time for another try."""
     import threading
-    import time
+    import types
 
-    from kelmo.config import Config
     from kelmo.errors import KelmoError
-    from kelmo.sessions import Sessions
+    from kelmo import session_control
+    from kelmo.core import baton as baton_module
+    from kelmo.core import state_core as state_core_module
 
     root = world_factory().root
     provider = tmp_path / 'native'
@@ -149,83 +166,114 @@ def test_a_session_end_that_waited_for_the_baton_still_ends_inside_its_deadline(
     transcript = provider / 'chat.jsonl'
     transcript.write_bytes(lines('claude'))
     configure(root, {'mode': 'auto', 'sources': {'claude': [str(provider)]}})
-    Sessions(Config.load(root)).close()
     core = core_factory(root)
-    taken, release = threading.Event(), threading.Event()
+    clock = FakeClock()
+    fake_time = types.SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep)
+    monkeypatch.setattr(state_core_module, 'time', fake_time)
+    monkeypatch.setattr(baton_module, 'time', fake_time)
+    monkeypatch.setattr(session_control, 'time', fake_time)
+    waiting, taken, release = threading.Event(), threading.Event(), threading.Event()
+    baton = core.storage.baton
+    real_wait = baton._condition.wait
+
+    def record_wait(timeout=None):
+        waiting.set()
+        result = real_wait(timeout)
+        clock.value = max(clock.value, 106.0)  # six seconds after the call, however often it wakes
+        return result
+
+    monkeypatch.setattr(baton._condition, 'wait', record_wait)
+    attempts, budgets = [], []
+
+    def busy_attempt(_config, _journal, _provider, _native_id, _source, _selected, _event, left, _budget):
+        attempts.append(True)
+        budgets.append(left)
+        clock.value += 0.9
+        raise KelmoError('E_BUSY', 'Synthetic busy journal.')
+
+    monkeypatch.setattr(session_control, '_bounded_attempt', busy_attempt)
 
     def publication():
-        with core.storage.baton.hold():
+        with baton.hold():
             taken.set()
-            release.wait(3.0)
+            release.wait(HOLD)
 
     holder = threading.Thread(target=publication, daemon=True)
-    holder.start()
-    assert taken.wait(5)
-    other = sqlite3.connect(Config.load(root).internal('.state/journal.sqlite3'), isolation_level=None)
-    other.execute('BEGIN IMMEDIATE')  # busy for the whole hook
-    body = {'action': 'session-end', 'payload': {'session_id': 'native', 'transcript_path': str(transcript)},
-            'context': {'provider': 'claude', 'internal_job': False}}
-    began = time.monotonic()
-    try:
+    outcome, done = [], threading.Event()
+
+    def serve():
+        body = {'action': 'session-end', 'payload': {'session_id': 'native', 'transcript_path': str(transcript)},
+                'context': {'provider': 'claude', 'internal_job': False}}
         try:
-            outcome = core.handle_hook(Context.local('hook', 7), body)
+            outcome.append(core.handle_hook(Context.local('hook', 8), body))
         except KelmoError as error:
-            outcome = error
-        seconds = time.monotonic() - began
+            outcome.append(error)
+        finally:
+            done.set()
+
+    caller = threading.Thread(target=serve, daemon=True)
+    holder.start()
+    assert taken.wait(GRANT)
+    try:
+        caller.start()
+        assert waiting.wait(GRANT), 'the session end never waited for the baton'
+        release.set()
+        assert done.wait(GRANT), 'the session end did not finish under its call deadline'
     finally:
         release.set()
-        other.execute('ROLLBACK')
-        other.close()
-        holder.join(5)
+        caller.join(GRANT)
+        holder.join(GRANT)
 
-    assert isinstance(outcome, KelmoError) and outcome.code == 'E_BUSY', outcome
-    assert seconds < 7.0, seconds
+    assert len(outcome) == 1 and isinstance(outcome[0], KelmoError) and outcome[0].code == 'E_BUSY', outcome
+    # 8 s from the call, less 0.5 s kept for the reply, less 6 s spent waiting; real time spent before the deadline
+    # was set can only lower it. A deadline measured from the baton would leave 5 s.
+    assert len(attempts) == 1 and 1.0 < budgets[0] <= 1.5, budgets
+    assert clock.sleeps == [], clock.sleeps
 
 
 def test_a_session_end_whose_baton_stays_held_past_its_deadline_fails_busy_inside_it(world_factory, core_factory,
-                                                                                    tmp_path):
-    """Another writer keeps the baton longer than the hook's deadline (its own journal statement waits on a lock
-    held outside the daemon): the session end does not wait for it past the deadline, it answers E_BUSY."""
+                                                                                    monkeypatch):
+    """The fake clock passes the call deadline while the baton stays held, so the hook refuses without acquiring it."""
     import threading
-    import time
+    import types
 
-    from kelmo.config import Config
     from kelmo.errors import KelmoError
-    from kelmo.sessions import Sessions
+    from kelmo.core import baton as baton_module
+    from kelmo.core import state_core as state_core_module
 
     root = world_factory().root
-    provider = tmp_path / 'native'
-    provider.mkdir()
-    transcript = provider / 'chat.jsonl'
-    transcript.write_bytes(lines('claude'))
-    configure(root, {'mode': 'auto', 'sources': {'claude': [str(provider)]}})
-    Sessions(Config.load(root)).close()
     core = core_factory(root)
+    clock = FakeClock()
+    fake_time = types.SimpleNamespace(monotonic=clock.monotonic)
+    monkeypatch.setattr(state_core_module, 'time', fake_time)
+    monkeypatch.setattr(baton_module, 'time', fake_time)
+    monkeypatch.setattr(core.storage.baton._condition, 'wait',
+                        lambda timeout=None: setattr(clock, 'value', clock.value + timeout + 0.1))
     taken, release = threading.Event(), threading.Event()
 
     def writer():
         with core.storage.baton.hold():
             taken.set()
-            release.wait(12.0)
+            release.wait(HOLD)
 
     holder = threading.Thread(target=writer, daemon=True)
     holder.start()
-    assert taken.wait(5)
-    body = {'action': 'session-end', 'payload': {'session_id': 'native', 'transcript_path': str(transcript)},
+    assert taken.wait(GRANT)
+    body = {'action': 'session-end', 'payload': {'session_id': 'native', 'transcript_path': '/synthetic/chat.jsonl'},
             'context': {'provider': 'claude', 'internal_job': False}}
-    began = time.monotonic()
     try:
         try:
-            outcome = core.handle_hook(Context.local('hook', 7), body)
+            outcome = core.handle_hook(Context.local('hook', 8), body)
         except KelmoError as error:
             outcome = error
-        seconds = time.monotonic() - began
+        assert not release.is_set(), 'the holder was released before the hook refused the wait'
     finally:
         release.set()
-        holder.join(15)
+        holder.join(GRANT)
 
-    assert seconds < 7.0, seconds
     assert isinstance(outcome, KelmoError) and outcome.code == 'E_BUSY', outcome
+
+
 def test_a_capture_spooled_after_the_start_is_ingested_once_a_hook_is_served(world_factory, core_factory):
     """`kelmod hook` spooled a capture while the core was running (no daemon answered in time): the next hook the
     core serves starts a pass over the spool, so the capture does not wait for the next start."""
@@ -245,7 +293,7 @@ def test_a_capture_spooled_after_the_start_is_ingested_once_a_hook_is_served(wor
     live = {'action': 'session-stop', 'payload': {'order': 'live'},
             'context': {'provider': 'claude', 'internal_job': True}}
     assert core.handle_hook(Context.local('hook', 30), live) == {}
-    limit = time.monotonic() + 10
+    limit = time.monotonic() + GRANT
     while list(spool.iterdir()) and time.monotonic() < limit:
         time.sleep(0.05)
     assert list(spool.iterdir()) == [], 'the spooled capture still waits for the next start'
@@ -308,7 +356,7 @@ def test_a_capture_spooled_during_a_pass_is_ingested_after_a_hook_served_meanwhi
         order = body['payload'].get('order')
         if order == 'first':
             inside.set()
-            assert gate.wait(10)
+            assert gate.wait(GRANT)
         served.append(order)
         return serve_hook(body, **options)
 
@@ -317,13 +365,13 @@ def test_a_capture_spooled_during_a_pass_is_ingested_after_a_hook_served_meanwhi
     live = {'action': 'session-stop', 'payload': {'order': 'live'},
             'context': {'provider': 'claude', 'internal_job': True}}
     assert core.handle_hook(Context.local('hook', 30), live) == {}
-    assert inside.wait(10), 'the pass did not start'
+    assert inside.wait(GRANT), 'the pass did not start'
     (spool / '00000000000000000002-101.json').write_text(capture_frame('late'))
     again = {'action': 'session-stop', 'payload': {'order': 'again'},
              'context': {'provider': 'claude', 'internal_job': True}}
     assert core.handle_hook(Context.local('hook', 30), again) == {}
     gate.set()
-    limit = time.monotonic() + 10
+    limit = time.monotonic() + GRANT
     while list(spool.iterdir()) and time.monotonic() < limit:
         time.sleep(0.05)
     assert list(spool.iterdir()) == [], 'the capture spooled during the pass still waits for the next start'
@@ -441,7 +489,7 @@ def test_a_pass_stopped_by_a_busy_journal_runs_again_when_a_hook_asked_meanwhile
         if body['payload'].get('order') == 'first' and not busy:
             busy.append(1)
             inside.set()
-            assert gate.wait(10)
+            assert gate.wait(GRANT)
             raise KelmoError('E_BUSY', 'Synthetic busy journal.')
         return serve_hook(body, **options)
 
@@ -450,12 +498,12 @@ def test_a_pass_stopped_by_a_busy_journal_runs_again_when_a_hook_asked_meanwhile
     live = {'action': 'session-stop', 'payload': {'order': 'live'},
             'context': {'provider': 'claude', 'internal_job': True}}
     assert core.handle_hook(Context.local('hook', 30), live) == {}
-    assert inside.wait(10), 'the pass did not start'
+    assert inside.wait(GRANT), 'the pass did not start'
     again = {'action': 'session-stop', 'payload': {'order': 'again'},
              'context': {'provider': 'claude', 'internal_job': True}}
     assert core.handle_hook(Context.local('hook', 30), again) == {}
     gate.set()
-    limit = time.monotonic() + 10
+    limit = time.monotonic() + GRANT
     while list(spool.iterdir()) and time.monotonic() < limit:
         time.sleep(0.05)
     assert list(spool.iterdir()) == [], 'the capture waits for the next hook after a busy pass dropped the ask'
@@ -542,13 +590,13 @@ def test_a_spool_pass_that_fails_ends_quietly_and_leaves_no_running_pass(world_f
     live = {'action': 'session-stop', 'payload': {'order': 'live'},
             'context': {'provider': 'claude', 'internal_job': True}}
     assert core.handle_hook(Context.local('hook', 30), live) == {}
-    limit = time.monotonic() + 10
+    limit = time.monotonic() + GRANT
     while core._spool is not None and time.monotonic() < limit:
         time.sleep(0.05)
     assert uncaught == [], uncaught
     assert core._spool is None, 'the failed pass is still held as the running pass'
     assert core.handle_hook(Context.local('hook', 30), live) == {}
-    limit = time.monotonic() + 10
+    limit = time.monotonic() + GRANT
     while list(spool.iterdir()) and time.monotonic() < limit:
         time.sleep(0.05)
     assert list(spool.iterdir()) == [], 'the next hook did not take the capture'
@@ -611,7 +659,7 @@ def test_a_stop_that_lands_while_the_spool_thread_starts_runs_no_pass(world_fact
     live = {'action': 'session-stop', 'payload': {'order': 'live'},
             'context': {'provider': 'claude', 'internal_job': True}}
     assert core.handle_hook(Context.local('hook', 30), live) == {}
-    limit = time.monotonic() + 5
+    limit = time.monotonic() + GRANT
     while core._spool is not None and time.monotonic() < limit:
         time.sleep(0.05)
     assert served == ['live'], served

@@ -9,6 +9,14 @@ import pytest
 
 from kelmo import cli
 
+# Far-apart times, so a thread starved of CPU under parallel shards, or woken late where the system coalesces timers
+# (a macOS runner), never decides a test: a caller that should get something at once is given GRANT seconds; a peer
+# that holds it (wrongly, if the test fails) lets go only after HOLD; an operation bound by a deadline of about a
+# second must end before SEPARATE.
+GRANT = 10.0
+HOLD = 60.0
+SEPARATE = 20.0
+
 
 def slow_command(monkeypatch):
     """Replaces the borrowed CLI run with one that waits until released, as a slow authority would."""
@@ -16,15 +24,15 @@ def slow_command(monkeypatch):
 
     def slow(*_args, **_kwargs):
         entered.set()
-        release.wait(10)
+        release.wait(HOLD)
         return {'ok': True}
 
     monkeypatch.setattr(cli, 'run_borrowed_client', slow)
     return entered, release
 
 
-def hook_waits(core, argv, monkeypatch):
-    """Seconds an urgent caller (a hook) waits for the owner lock while edge.cli runs `argv`; None past 1 s."""
+def hook_waits(core, argv, monkeypatch, timeout=GRANT):
+    """Seconds an urgent caller (a hook) waits for the owner lock while edge.cli runs `argv`; None past `timeout`."""
     entered, release = slow_command(monkeypatch)
     context = SimpleNamespace(remaining=lambda: 30.0, check=lambda: None)
     command = threading.Thread(target=lambda: core.handle_cli(context, {'argv': argv}), daemon=True)
@@ -32,7 +40,7 @@ def hook_waits(core, argv, monkeypatch):
     try:
         assert entered.wait(5)
         start = time.monotonic()
-        got = core._owner.acquire(timeout=1.0, urgent=True)
+        got = core._owner.acquire(timeout=timeout, urgent=True)
         waited = time.monotonic() - start
         if got:
             core._owner.release()
@@ -46,12 +54,13 @@ def hook_waits(core, argv, monkeypatch):
 def test_a_hook_gets_the_outbox_while_a_status_command_waits(edge, monkeypatch, argv):
     core, _client, _ = edge
     waited = hook_waits(core, argv, monkeypatch)
-    assert waited is not None and waited < 1.0, f'the hook waited for `kelmo {" ".join(argv)}`'
+    assert waited is not None, f'the hook waited for `kelmo {" ".join(argv)}`'
 
 
 def test_a_command_that_rewrites_the_outbox_still_holds_it(edge, monkeypatch):
     core, _client, _ = edge
-    assert hook_waits(core, ['client', 'flush'], monkeypatch) is None, 'a flush let the hook in mid-command'
+    # The flush holds the outbox until the test releases it, so this second is not a race.
+    assert hook_waits(core, ['client', 'flush'], monkeypatch, timeout=1.0) is None, 'a flush let the hook in mid-command'
 
 
 class SlowHelloChannel:
@@ -63,7 +72,7 @@ class SlowHelloChannel:
     def request(self, frame, timeout=None):
         from kelmo.client import PROTOCOL
         self.entered.set()
-        self.release.wait(10)
+        self.release.wait(HOLD)
         return {'protocol': PROTOCOL, 'request_id': frame['request_id'], 'ok': True,
                 'result': {'authority_id': self.authority, 'operations': ['hello']}}
 
@@ -92,11 +101,11 @@ def test_a_hook_gets_the_outbox_while_a_status_probe_waits_for_the_authority(pro
         command.start()
         assert entered.wait(5), 'the probe never opened a channel'
         start = time.monotonic()
-        got = core._owner.acquire(timeout=1.0, urgent=True)
+        got = core._owner.acquire(timeout=GRANT, urgent=True)
         waited = time.monotonic() - start
         if got:
             core._owner.release()
-        assert got and waited < 1.0, 'the hook waited for `kelmo client status --probe`'
+        assert got and waited < GRANT, 'the hook waited for `kelmo client status --probe`'
     finally:
         release.set()
         command.join(10)
@@ -117,7 +126,7 @@ class OneAtATimeChannel:
             result = {'authority_id': self.authority, 'operations': ['hello', 'status']}
         else:
             self.entered.set()
-            self.release.wait(10)
+            self.release.wait(HOLD)
             result = {'ok': True}
         return {'protocol': PROTOCOL, 'request_id': frame['request_id'], 'ok': True, 'result': result}
 
@@ -142,11 +151,11 @@ def test_a_hook_gets_the_outbox_while_status_waits_on_a_one_request_channel(prof
         command.start()
         assert entered.wait(5), 'status never reached the authority'
         start = time.monotonic()
-        got = core._owner.acquire(timeout=1.0, urgent=True)
+        got = core._owner.acquire(timeout=GRANT, urgent=True)
         waited = time.monotonic() - start
         if got:
             core._owner.release()
-        assert got and waited < 1.0, 'the hook waited for `kelmo status` on a one-request channel'
+        assert got and waited < GRANT, 'the hook waited for `kelmo status` on a one-request channel'
     finally:
         release.set()
         command.join(10)
@@ -170,7 +179,7 @@ def test_a_hook_with_writes_queued_does_not_outwait_its_deadline_behind_a_slow_h
         with client.deadline(1.0):
             result = client.flush()
         waited = time.monotonic() - start
-        assert waited < 2.0, f'the delivery waited {waited:.1f} s for another caller\'s hello'
+        assert waited < SEPARATE, f'the delivery waited {waited:.1f} s for another caller\'s hello'
         assert result['pending'] == 1, result
     finally:
         release.set()
@@ -241,7 +250,7 @@ def test_a_probe_hello_on_its_own_channel_does_not_hold_the_main_channel(profile
             from kelmo.client import PROTOCOL
             if frame['op'] == 'hello' and not self.first:
                 entered.set()
-                release.wait(10)
+                release.wait(HOLD)
             result = ({'authority_id': profile.authority_id, 'operations': ['hello', 'status']}
                       if frame['op'] == 'hello' else {'ok': True})
             return {'protocol': PROTOCOL, 'request_id': frame['request_id'], 'ok': True, 'result': result}
@@ -257,7 +266,7 @@ def test_a_probe_hello_on_its_own_channel_does_not_hold_the_main_channel(profile
         assert entered.wait(5), 'the probe never opened its channel'
         start = time.monotonic()
         answer = client.call('status')
-        assert answer == {'ok': True} and time.monotonic() - start < 1.0, 'the read waited for the probe hello'
+        assert answer == {'ok': True} and time.monotonic() - start < GRANT, 'the read waited for the probe hello'
     finally:
         release.set()
         client.close()
@@ -356,7 +365,7 @@ def test_dropping_a_failed_channel_does_not_wait_without_bound_for_its_turn(prof
         def request(self, frame, timeout=None):
             if frame['op'] != 'hello' and not entered.is_set():
                 entered.set()
-                release.wait(10)
+                release.wait(HOLD)
             result = ({'authority_id': profile.authority_id, 'operations': ['hello', 'status']}
                       if frame['op'] == 'hello' else {'ok': True})
             return {'protocol': PROTOCOL, 'request_id': frame['request_id'], 'ok': True, 'result': result}
@@ -372,10 +381,9 @@ def test_dropping_a_failed_channel_does_not_wait_without_bound_for_its_turn(prof
         reader.start()
         assert entered.wait(5)
         dropper = threading.Thread(target=client._drop, args=(channel,), daemon=True)
-        start = time.monotonic()
         dropper.start()
-        dropper.join(3)
-        assert not dropper.is_alive() and time.monotonic() - start < 3, 'the drop waited for the other request'
+        dropper.join(GRANT)
+        assert not dropper.is_alive(), 'the drop waited for the other request'
         assert not channel.closed, 'the channel was closed under the request in flight'
         release.set()
         reader.join(10)
@@ -399,7 +407,7 @@ def test_two_borrowed_status_commands_at_once_leave_standard_output_alone(monkey
         def parse_args(argv):
             if threading.current_thread().name == 'first':
                 a_in.set()
-                b_in.wait(1)
+                b_in.wait(1)  # parses take turns, so this times out unless the second parse overlaps the first
             else:
                 b_in.set()
                 a_done.wait(5)
@@ -437,7 +445,7 @@ def test_status_reports_the_outbox_busy_instead_of_outwaiting_its_deadline(profi
     def hold():
         with client.outbox._serial:
             holding.set()
-            release.wait(10)
+            release.wait(HOLD)
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
@@ -446,7 +454,7 @@ def test_status_reports_the_outbox_busy_instead_of_outwaiting_its_deadline(profi
         start = time.monotonic()
         with client.deadline(1.0):
             status = ClientService(client).status()
-        assert time.monotonic() - start < 2.0, 'status waited for the outbox past its deadline'
+        assert time.monotonic() - start < SEPARATE, 'status waited for the outbox past its deadline'
         assert status['outbox'] == {'busy': True}, status
     finally:
         release.set()
@@ -509,7 +517,7 @@ def test_client_status_reports_the_outbox_busy_instead_of_outwaiting_its_deadlin
     def hold():
         with client.outbox._serial:
             holding.set()
-            release.wait(10)
+            release.wait(HOLD)
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
@@ -518,7 +526,7 @@ def test_client_status_reports_the_outbox_busy_instead_of_outwaiting_its_deadlin
         start = time.monotonic()
         with client.deadline(1.0):
             status = client.local_status()
-        assert time.monotonic() - start < 2.0, 'client status waited for the outbox past its deadline'
+        assert time.monotonic() - start < SEPARATE, 'client status waited for the outbox past its deadline'
         assert status['outbox'] == {'busy': True}, status
     finally:
         release.set()
@@ -616,11 +624,11 @@ def test_a_hook_gets_the_outbox_while_status_waits_on_a_kelmo2_channel(profile):
         command.start()
         assert entered.wait(5), 'status never reached the authority'
         start = time.monotonic()
-        got = core._owner.acquire(timeout=1.0, urgent=True)
+        got = core._owner.acquire(timeout=GRANT, urgent=True)
         waited = time.monotonic() - start
         if got:
             core._owner.release()
-        assert got and waited < 1.0, 'the hook waited for `kelmo status` on a kelmo/2 channel'
+        assert got and waited < GRANT, 'the hook waited for `kelmo status` on a kelmo/2 channel'
     finally:
         release.set()
         command.join(10)
@@ -649,7 +657,7 @@ def test_dropping_a_failed_channel_does_not_wait_past_its_deadline_for_a_caller_
     def slow_hello():
         with client._connecting:
             connecting.set()
-            release.wait(10)
+            release.wait(HOLD)
 
     try:
         failed = client._connect()
@@ -659,7 +667,7 @@ def test_dropping_a_failed_channel_does_not_wait_past_its_deadline_for_a_caller_
         start = time.monotonic()
         with client.deadline(1.0):
             client._drop(failed)
-        assert time.monotonic() - start < 2.0, 'the drop waited past its deadline for the hello of another caller'
+        assert time.monotonic() - start < SEPARATE, 'the drop waited past its deadline for the hello of another caller'
         release.set()
         holder.join(10)
         assert client._connect() is not failed, 'the failed channel was handed out again'
@@ -676,13 +684,13 @@ def test_client_status_reports_the_outbox_busy_while_another_process_holds_the_f
     client = SharedClient(profile, channel_factory=factory, multiplex=True)
     other = sqlite3.connect(profile.state / 'outbox.sqlite3', timeout=0, check_same_thread=False)
     other.execute('BEGIN EXCLUSIVE')
-    release = threading.Timer(6.0, other.rollback)
+    release = threading.Timer(HOLD, other.rollback)
     release.start()
     try:
         start = time.monotonic()
         with client.deadline(1.0):
             status = client.local_status()
-        assert time.monotonic() - start < 2.0, 'client status waited for another process past its deadline'
+        assert time.monotonic() - start < SEPARATE, 'client status waited for another process past its deadline'
         assert status['outbox'] == {'busy': True}, status
     finally:
         release.cancel()
@@ -749,7 +757,7 @@ def test_a_channel_closed_when_its_request_ends_waits_no_longer_than_that_reques
         def request(self, frame, timeout=None):
             if frame['op'] != 'hello' and not entered.is_set():
                 entered.set()
-                release.wait(10)
+                release.wait(HOLD)
             result = ({'authority_id': profile.authority_id, 'operations': ['hello', 'status']}
                       if frame['op'] == 'hello' else {'ok': True})
             return {'protocol': PROTOCOL, 'request_id': frame['request_id'], 'ok': True, 'result': result}
@@ -791,7 +799,7 @@ class WritesChannel:
             result = {'authority_id': self.authority, 'operations': ['hello', 'status', 'capture']}
         elif frame['op'] == 'status':
             self.entered.set()
-            self.release.wait(10)
+            self.release.wait(HOLD)
             result = {'ok': True}
         else:
             result = {'operation_id': 'op-1'}
@@ -815,7 +823,7 @@ def test_dropping_a_one_request_channel_under_another_request_does_not_wait_for_
         assert entered.wait(5)
         start = time.monotonic()
         client._close_channel(channel)
-        assert time.monotonic() - start < 0.5, 'the drop waited for the request on the channel'
+        assert time.monotonic() - start < GRANT, 'the drop waited for the request on the channel'
         assert channel.close_when_free, 'the channel was not marked for its request to close'
     finally:
         release.set()
@@ -875,7 +883,7 @@ def test_a_delivery_refused_because_the_channel_was_busy_counts_no_attempt(profi
     def hold_the_turn():  # another request in flight on the one-request channel
         with client._turn_for(channel):
             held.set()
-            done.wait(10)
+            done.wait(HOLD)
 
     reader = threading.Thread(target=hold_the_turn, daemon=True)
     try:
@@ -907,7 +915,7 @@ def test_daemon_status_answers_while_another_caller_holds_the_outbox_connection(
     def hold():
         with client.outbox._serial:
             held.set()
-            release.wait(10)
+            release.wait(HOLD)
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
@@ -915,7 +923,8 @@ def test_daemon_status_answers_while_another_caller_holds_the_outbox_connection(
         assert held.wait(5)
         start = time.monotonic()
         status = core.status()
-        assert time.monotonic() - start < 2.0, 'daemon status waited for the outbox connection'
+        # Its own budget is 5 s: a status that waited for the holder would answer at about 5 s, not at once.
+        assert time.monotonic() - start < 2.5, 'daemon status waited for the outbox connection'
         assert status['outbox'] == {'busy': True}, status
     finally:
         release.set()
@@ -958,11 +967,11 @@ def test_a_hook_gets_the_outbox_while_status_waits_and_a_delivery_needs_the_chan
         delivery.start()
         time.sleep(0.3)  # the delivery takes the outbox and asks for a channel
         start = time.monotonic()
-        got = core._owner.acquire(timeout=1.0, urgent=True)
+        got = core._owner.acquire(timeout=GRANT, urgent=True)
         waited = time.monotonic() - start
         if got:
             core._owner.release()
-        assert got and waited < 1.0, f'the hook waited {waited:.2f} s behind a delivery held by status'
+        assert got and waited < GRANT, f'the hook waited {waited:.2f} s behind a delivery held by status'
     finally:
         release.set()
         status.join(10)
@@ -984,7 +993,7 @@ def test_a_status_read_on_a_cold_channel_holds_no_connect_a_delivery_waits_for(p
             self.frames.append(frame['op'])
             if frame['op'] == 'hello' and self.slow:
                 entered.set()
-                release.wait(10)
+                release.wait(HOLD)
             result = ({'authority_id': profile.authority_id, 'operations': ['hello', 'status', 'capture']}
                       if frame['op'] == 'hello' else {'operation_id': 'op-1'} if frame['op'] == 'capture'
                       else {'ok': True})
@@ -1005,9 +1014,10 @@ def test_a_status_read_on_a_cold_channel_holds_no_connect_a_delivery_waits_for(p
         assert entered.wait(5), 'status never connected'
         client.outbox.enqueue('capture', {'content': 'note', 'intent': 'archive'}, 'cold-one')
         started = time.monotonic()
-        with client.deadline(3.0):
+        with client.deadline(GRANT):
             result = client.flush()
-        assert time.monotonic() - started < 1.0, 'the delivery waited for the status hello'
+        # Waiting for the status hello, which never comes before the test ends, would deliver nothing.
+        assert time.monotonic() - started < GRANT, 'the delivery waited for the status hello'
         assert result['delivered'] == 1, result
     finally:
         release.set()
@@ -1095,30 +1105,42 @@ def test_a_channel_dropped_while_a_delivery_waited_for_its_turn_carries_no_reque
         client.close()
 
 
-def test_a_bounded_summary_counts_its_wait_for_the_outbox_against_its_bound(profile):
-    """Half the bound went to waiting for another thread in the outbox; another process then holds the file: the
-    summary answers busy within its bound, not after the bound again."""
+def test_a_bounded_summary_counts_its_wait_for_the_outbox_against_its_bound(profile, monkeypatch):
+    """Half the 4 s bound goes to waiting for another thread in the outbox; another process then holds the file:
+    the wait for the file ends at the summary's bound, not 4 s after the wait for the thread. Read where the summary
+    sets that end, so only the moment between two of its lines can drift, not a stopwatch around the whole call."""
     import sqlite3
+    from contextlib import contextmanager
     from kelmo.client import SharedClient
     client = SharedClient(profile, multiplex=True)
     other = sqlite3.connect(profile.state / 'outbox.sqlite3', timeout=0, check_same_thread=False)
-    held = threading.Event()
+    held, ends = threading.Event(), []
+    real_waiting = client.outbox.waiting
+
+    @contextmanager
+    def waiting(seconds):
+        with real_waiting(seconds):
+            ends.append(client.outbox._wait_until)
+            yield
+
+    monkeypatch.setattr(client.outbox, 'waiting', waiting)
 
     def hold():
         with client.outbox._serial:
             held.set()
             other.execute('BEGIN EXCLUSIVE')
-            time.sleep(0.6)
+            time.sleep(2.0)
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
         holder.start()
         assert held.wait(5)
         started = time.monotonic()
-        summary = client.outbox.summary_within(1.0)
-        took = time.monotonic() - started
+        summary = client.outbox.summary_within(4.0)
         assert summary == {'busy': True}, summary
-        assert took < 1.3, f'the summary took {took:.2f} s for a bound of 1 s'
+        assert ends, 'the summary never waited for the file'
+        # The right end is started + 4; the wrong one, the bound again after the 2 s wait, started + 6.
+        assert ends[0] - started < 5.0, f'the wait for the file ends {ends[0] - started:.2f} s after the start'
     finally:
         holder.join(10)
         other.rollback()
@@ -1133,15 +1155,15 @@ def test_a_read_on_a_one_request_channel_keeps_the_owner_so_an_urgent_hook_goes_
     read ends, ahead of a delivery that waits for it; the hook is not held behind that delivery's own send."""
     from kelmo.client import PROTOCOL, SharedClient
     from kelmo.core.edge_core import EdgeCore
-    entered, release = threading.Event(), threading.Event()
+    entered, release, sent = threading.Event(), threading.Event(), threading.Event()
 
     class Channel:
         def request(self, frame, timeout=None):
             if frame['op'] == 'trace':
                 entered.set()
-                release.wait(10)
+                release.wait(HOLD)
             if frame['op'] == 'capture':
-                time.sleep(2.0)
+                sent.wait(HOLD)  # a send the hook must never be held behind
             result = ({'authority_id': profile.authority_id, 'operations': ['hello', 'trace', 'capture']}
                       if frame['op'] == 'hello' else {'operation_id': 'op-1'} if frame['op'] == 'capture'
                       else {'ok': True})
@@ -1170,13 +1192,14 @@ def test_a_read_on_a_one_request_channel_keeps_the_owner_so_an_urgent_hook_goes_
         time.sleep(0.3)  # the delivery asks for the outbox (or, without it, for the channel)
         threading.Timer(0.5, release.set).start()
         started = time.monotonic()
-        got = core._owner.acquire(timeout=2.5, urgent=True)
+        got = core._owner.acquire(timeout=GRANT, urgent=True)
         waited = time.monotonic() - started
         if got:
             core._owner.release()
-        assert got and waited < 1.5, f'the urgent hook waited {waited:.2f} s behind a delivery started after the read'
+        assert got, f'the urgent hook waited {waited:.2f} s behind a delivery started after the read'
     finally:
         release.set()
+        sent.set()
         reader.join(10)
         delivery.join(10)
         core.close()
@@ -1184,9 +1207,8 @@ def test_a_read_on_a_one_request_channel_keeps_the_owner_so_an_urgent_hook_goes_
 
 
 def test_a_bounded_summary_holds_its_bound_across_all_its_queries(profile):
-    """Another process takes the outbox file between the summary's queries, each time for half a second: the
-    summary reads under one transaction, so the file cannot be taken between its queries and it answers within
-    its bound."""
+    """Another process tries to take the outbox file between the summary's queries and would keep it: the summary
+    reads under one transaction, so the file cannot be taken between its queries and the summary answers."""
     import sqlite3
     from kelmo.client import SharedClient
     client = SharedClient(profile, multiplex=True)
@@ -1204,17 +1226,18 @@ def test_a_bounded_summary_holds_its_bound_across_all_its_queries(profile):
             other.execute('BEGIN EXCLUSIVE')
         except sqlite3.OperationalError:
             return  # the summary's own read lock keeps the file
-        threading.Timer(0.5, other.rollback).start()
+        taken.append(statement)
 
+    taken = []
     client.outbox.conn.set_trace_callback(between)
     try:
-        started = time.monotonic()
-        summary = client.outbox.summary_within(1.0)
-        took = time.monotonic() - started
-        assert took < 1.3, f'the summary took {took:.2f} s for a bound of 1 s ({summary})'
+        summary = client.outbox.summary_within(GRANT)
+        assert taken == [], f'another process took the file between the summary\'s queries: {taken}'
+        assert summary.get('pending') == 1, summary
     finally:
         client.outbox.conn.set_trace_callback(None)
-        time.sleep(0.6)
+        if other.in_transaction:
+            other.rollback()
         other.close()
         client.close()
 

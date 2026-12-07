@@ -6,15 +6,15 @@ the router sends it, so what happens to the call is decided by the router alone,
 to end it. The operation table is the stub table of daemon_harness, with a replay class changed where a case needs it."""
 import os
 import signal
-import time
 
 import pytest
 
 from daemon_harness import OPERATIONS, error_of, wait_for
 
-# The time the router gets to take a caller's cancel or close. It handles a local frame in microseconds, and the
-# frozen core cannot change the call's state in that time, so only the router's record can.
-ROUTER_SETTLE = 0.3
+# The core stays busy for 60 s unless killed; event barriers confirm cancel or close reached the router before that.
+GRANT = 10.0
+HOLD = 60.0
+SEPARATE = 20.0
 
 
 def table(overrides):
@@ -59,22 +59,27 @@ def test_a_keyed_call_is_sent_again_only_while_its_caller_still_waits(start, end
     daemon = start(operations=table({"state.sleep": ("work", "keyed")}))
     client = daemon.client()
     tag = f"keyed-{ending}"
-    call_id = client.call("state.sleep", {"tag": tag, "seconds": 2}, key=f"key-{ending}", deadline_ms=60000)
-    wait_for(lambda: delivered(daemon, tag), what="the call running on the first core")
+    call_id = client.call("state.sleep", {"tag": tag, "seconds": HOLD}, key=f"key-{ending}", deadline_ms=120000)
+    wait_for(lambda: delivered(daemon, tag), timeout=SEPARATE, what="the call running on the first core")
     frozen = daemon.core()["pid"]
     os.kill(frozen, signal.SIGSTOP)
     if ending == "cancelled":
         client.cancel(call_id)
+        barrier = client.call("daemon.status")
+        assert client.reply(barrier, timeout=GRANT)[0]["ok"] is True
     elif ending == "closed":
         client.close()
-    time.sleep(ROUTER_SETTLE)
+        wait_for(lambda: (status := daemon.status()) is not None and status["connections"] <= 1,
+                 timeout=GRANT, what="the router processing the closed caller")
     os.kill(frozen, signal.SIGKILL)
-    wait_for(lambda: daemon.settled(restarts=1), timeout=20, what="the core restarted")
+    wait_for(lambda: daemon.settled(restarts=1), timeout=SEPARATE, what="the core restarted")
     if ending == "kept":
-        # Control: an uncancelled keyed call is sent once more, and the restarted core answers it.
-        header, body = client.reply(call_id)
-        assert header["ok"] is True and body["tag"] == tag
-        sent = delivered(daemon, tag)
+        # Control: the still-waiting keyed call reaches the restarted core; its long handler is left for teardown.
+        def replayed():
+            found = delivered(daemon, tag)
+            return found if len(found) >= 2 else None
+
+        sent = wait_for(replayed, timeout=GRANT, what="the keyed call replayed on the restarted core")
         assert len(sent) == 2 and sent[1]["pid"] != frozen
     elif ending == "cancelled":
         # The restarted core never sees the call, and the cancelled caller gets the restart refusal.
@@ -103,13 +108,13 @@ def test_a_lane_whose_slot_is_held_by_an_unanswered_call_restarts_its_core(start
     daemon = start()
     client = daemon.client()
     first = daemon.core()["pid"]
-    call_id = client.call("state.sleep", {"tag": "stuck", "seconds": 60}, deadline_ms=300)
-    wait_for(lambda: delivered(daemon, "stuck"), what="the call running on the core")
+    call_id = client.call("state.sleep", {"tag": "stuck", "seconds": HOLD}, deadline_ms=2000)
+    wait_for(lambda: delivered(daemon, "stuck"), timeout=SEPARATE, what="the call running on the core")
     # The core never answers the call or the cancel the router sends after its deadline and grace period.
     os.kill(first, signal.SIGSTOP)
-    error = error_of(client.reply(call_id, timeout=20)[0])
+    error = error_of(client.reply(call_id, timeout=SEPARATE)[0])
     assert error["code"] == "E_DEADLINE"
-    wait_for(lambda: daemon.settled(restarts=1), timeout=20, what="the core of the stuck lane restarted")
+    wait_for(lambda: daemon.settled(restarts=1), timeout=SEPARATE, what="the core of the stuck lane restarted")
     assert daemon.core()["pid"] != first
     # The lane serves again on the new core.
     header, _ = client.reply(client.call("state.sleep", {"tag": "after", "seconds": 0}))

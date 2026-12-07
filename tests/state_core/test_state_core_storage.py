@@ -2,7 +2,6 @@
 A keyed write applies once however often it is sent. The writer connection is guarded by the baton,
 and a create that waits does not hold another client's write."""
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -16,6 +15,11 @@ from kelmo.core.baton import BatonError
 from kelmo.core.context import Context, Origin
 from kelmo.core.state_core import READS, Routed
 from kelmo.errors import KelmoError
+
+# A create that waits 12 s for its operation, and the time another client's write gets meanwhile: answering at once
+# takes well under 6 s even on a loaded runner; a write held behind the wait would take about 12 s.
+CREATE_WAITS = 12
+OTHER_WRITE_BOUND = 6.0
 
 # Each state core read, called through Routed; `found` names one captured and one archived record.
 READ_CALLS = {
@@ -143,7 +147,7 @@ def test_a_create_that_waits_does_not_hold_another_clients_write(shared, core_fa
     core = core_factory(shared.world.root, profile_path=profile_path(shared))
     arguments = {'content': 'A note that waits for its operation.', 'project': 'app',
                  'filename': 'waiting.md', 'targets': [APP_PAGE], 'idempotency_key': 'wait-a',
-                 'wait': 5}
+                 'wait': CREATE_WAITS}
     waiting = ThreadPoolExecutor(max_workers=1)
     try:
         context = Context.local('wait-a', 60, origin=Origin('mac-a'))
@@ -152,11 +156,12 @@ def test_a_create_that_waits_does_not_hold_another_clients_write(shared, core_fa
         wait_for(lambda: count_named(core, 'waiting.md') == 1, timeout=10,
                  what='the waiting create')
 
-        started = time.monotonic()
-        reply = core.client_request(core.profile.bindings.origin('mac-b'),
-                                    capture('B writes while A waits.', 'other.md', 'other-b'))
-        elapsed = time.monotonic() - started
-        assert reply['ok'] is True and elapsed < 2
+        assert not pending.done(), 'the first create finished before the competing write'
+        reply = answered_within(
+            OTHER_WRITE_BOUND,
+            lambda: core.client_request(core.profile.bindings.origin('mac-b'),
+                                        capture('B writes while A waits.', 'other.md', 'other-b')))
+        assert reply['ok'] is True
         assert pending.result(timeout=30)['operation']['id']
     finally:
         waiting.shutdown(wait=True)

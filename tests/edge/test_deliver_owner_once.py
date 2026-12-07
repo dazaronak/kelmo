@@ -8,6 +8,12 @@ from kelmo.client import SharedClient
 from kelmo.core import edge_core
 from kelmo.core.edge_core import EdgeCore, OwnerLock
 
+# A busy pass must finish under GRANT, not when its holder gives up after HOLD; a retry must
+# come before the deliverer's normal 30 s interval, with room for a loaded runner.
+GRANT = 10.0
+HOLD = 60.0
+RETRY_WINDOW = 20.0
+
 
 class Answering:
     """An authority that answers every request at once, so a pass that reaches the channel delivers."""
@@ -39,7 +45,9 @@ def _passes(core, count, seconds=10):
         assert core._last.get('at') != before, 'the deliverer finished no pass'
 
 
-def test_a_pass_with_entries_pending_does_not_wait_for_a_held_owner(profile):
+def test_a_pass_with_entries_pending_does_not_wait_for_a_held_owner(profile, monkeypatch):
+    # A pass that waited for the held owner would wait out its own deadline: that deadline outlasts GRANT here.
+    monkeypatch.setattr(edge_core, 'DELIVER_SECONDS', HOLD)
     client = _client(profile)
     core = EdgeCore(profile.root, client=client)
     _passes(core, 1)
@@ -56,28 +64,25 @@ def test_a_pass_with_entries_pending_does_not_wait_for_a_held_owner(profile):
     def hold():
         core._owner.acquire()
         taken.set()
-        release.wait(30)
+        release.wait(HOLD)
         core._owner.release()
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
         holder.start()
-        assert taken.wait(5)
+        assert taken.wait(GRANT)
         client.outbox.enqueue('session_append', {'content': 'x', 'provider': 'claude'}, 'pending-while-held')
-        started = time.monotonic()
-        _passes(core, 1)
-        took = time.monotonic() - started
-        assert took < 1.0, f'the pass waited {took:.2f} s for the held owner'
+        _passes(core, 1, seconds=GRANT)
         assert core._last['result'].get('stopped') == 'E_BUSY', core._last
         assert 'session_append' not in sent, sent
         before = core._last['at']
-        stop = time.monotonic() + edge_core.BUSY_RETRY_SECONDS + 1.5
+        stop = time.monotonic() + RETRY_WINDOW
         while core._last.get('at') == before and time.monotonic() < stop:
             time.sleep(0.05)
         assert core._last.get('at') != before, 'the deliverer did not look again a second later'
     finally:
         release.set()
-        holder.join(10)
+        holder.join(GRANT)
         core.close()
 
 

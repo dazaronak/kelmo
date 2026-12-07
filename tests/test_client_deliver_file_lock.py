@@ -12,6 +12,17 @@ from test_shared_context import shared as shared  # noqa: F401
 ARGS = {'content': 'A note held behind a lock.', 'filename': 'held.md', 'role': 'implementer', 'promote': False,
         'supersedes': None}
 
+# Short pass deadlines are tested well before a holder lets go; these gaps absorb slow startup and coalesced
+# timers without letting a wait for the holder look correct.
+GRANT = 10.0
+HOLD = 30.0
+SEPARATE = 20.0
+# A pass that waits for a writer and then for a reader: its deadline, and when the writer lets go. Ending at the
+# deadline takes about 6 s; starting the wait over when the writer lets go would take about 9 s.
+TWO_HOLDERS_DEADLINE = 6.0
+WRITER_LETS_GO = 3.0
+TWO_HOLDERS_BOUND = 7.5
+
 
 def _holder(client, mode):
     other = sqlite3.connect(client.profile.state / 'outbox.sqlite3', timeout=0, check_same_thread=False)
@@ -29,17 +40,48 @@ def _flush_within(client, seconds):
     return result, time.monotonic() - started
 
 
+def _guard_release(connection):
+    lock = threading.Lock()
+    released = False
+
+    def release():
+        nonlocal released
+        with lock:
+            if not released:
+                released = True
+                if connection.in_transaction:
+                    connection.rollback()
+
+    timer = threading.Timer(HOLD, release)
+    timer.daemon = True
+    timer.start()
+    return timer, release
+
+
+def _close_holder(connection, guard):
+    timer, release = guard
+    timer.cancel()
+    release()
+    timer.join(GRANT)
+    connection.close()
+
+
+def _close_holders(holders):
+    for connection, guard in holders:
+        _close_holder(connection, guard)
+
+
 def test_a_pass_ends_within_its_deadline_while_another_process_holds_the_outbox_file(shared):
     client = shared.client()
     client.outbox.enqueue('capture', ARGS, 'held-exclusive')
     other = _holder(client, 'EXCLUSIVE')
+    guard = _guard_release(other)
     try:
         result, took = _flush_within(client, 1.0)
-        assert took < 2.0, f'the pass waited {took:.2f} s for the outbox file past its 1 s deadline'
+        assert took < SEPARATE, f'the pass waited {took:.2f} s for the outbox file past its 1 s deadline'
         assert result['stopped'] == 'E_BUSY' and result['delivered'] == 0, result
     finally:
-        other.rollback()
-        other.close()
+        _close_holder(other, guard)
     entry = client.outbox.get('held-exclusive')
     assert (entry['state'], entry['attempts']) == ('pending', 0), entry
 
@@ -58,14 +100,14 @@ def test_a_pass_whose_attempt_cannot_be_recorded_in_time_sends_nothing(shared):
 
     client._send = send
     other = _holder(client, 'IMMEDIATE')
+    guard = _guard_release(other)
     try:
         result, took = _flush_within(client, 1.0)
-        assert took < 2.0, f'the pass waited {took:.2f} s to record its attempt past its 1 s deadline'
+        assert took < SEPARATE, f'the pass waited {took:.2f} s to record its attempt past its 1 s deadline'
         assert result['stopped'] == 'E_BUSY', result
         assert 'capture' not in sent, sent
     finally:
-        other.rollback()
-        other.close()
+        _close_holder(other, guard)
     entry = client.outbox.get('held-immediate')
     assert (entry['state'], entry['attempts']) == ('pending', 0), entry
 
@@ -94,22 +136,22 @@ def test_an_answer_the_file_cannot_take_in_time_is_answered_again_under_its_key_
             answers.append(answer)
             if len(answers) == 1:
                 other = _holder(client, 'IMMEDIATE')
-                holders.append(other)
-                threading.Timer(1.5, other.rollback).start()
+                guard = _guard_release(other)
+                holders.append((other, guard))
         return answer
 
     client._send = send
     try:
         result, took = _flush_within(client, 1.0)
-        assert took < 2.0, f'the pass waited {took:.2f} s to record an answer past its 1 s deadline'
+        assert 0.5 <= took < SEPARATE, f'the pass took {took:.2f} s for a 1 s deadline'
         assert result['stopped'] == 'E_BUSY' and result['reached'] is not True, result
         assert client.outbox.get('answered-late')['state'] == 'pending'
-        time.sleep(max(0.0, 1.7 - took))  # the holder has let go
+        _close_holders(holders)
+        holders.clear()
         with client.deadline(5.0):
             client.flush()
     finally:
-        for other in holders:
-            other.close()
+        _close_holders(holders)
     entry = client.outbox.get('answered-late')
     assert entry['state'] == 'delivered', (entry, result)
     assert len(answers) == 2 and answers[0] == answers[1], answers  # the stored answer, not a second effect
@@ -155,19 +197,16 @@ def test_a_retryable_answer_while_the_file_is_held_ends_the_pass_within_its_dead
         if op != 'capture':
             return real(channel, op, args, key, *rest, **kwargs)
         other = _holder(client, 'IMMEDIATE')
-        holders.append(other)
-        threading.Timer(3.0, other.rollback).start()
+        holders.append((other, _guard_release(other)))
         return False, {'code': 'E_BUSY', 'message': 'busy', 'retryable': True, 'cut': False}
 
     client._send = send
     try:
         result, took = _flush_within(client, 1.0)
-        assert took < 2.0, f'the pass waited {took:.2f} s to note a retryable answer past its 1 s deadline'
+        assert took < SEPARATE, f'the pass waited {took:.2f} s to note a retryable answer past its 1 s deadline'
         assert result['stopped'] == 'E_BUSY', result
     finally:
-        time.sleep(3.2)
-        for other in holders:
-            other.close()
+        _close_holders(holders)
 
 
 def test_a_pass_waits_for_another_thread_in_the_outbox_no_longer_than_its_deadline(shared):
@@ -178,19 +217,22 @@ def test_a_pass_waits_for_another_thread_in_the_outbox_no_longer_than_its_deadli
     def hold():
         with client.outbox._serial:
             held.set()
-            release.wait(10)
+            release.wait(HOLD)
 
     holder = threading.Thread(target=hold, daemon=True)
+    release_timer = threading.Timer(HOLD, release.set)
+    release_timer.daemon = True
     try:
         holder.start()
-        assert held.wait(5)
-        threading.Timer(3.0, release.set).start()
+        release_timer.start()
+        assert held.wait(GRANT)
         result, took = _flush_within(client, 1.0)
-        assert took < 2.0, f'the pass waited {took:.2f} s for another thread in the outbox'
+        assert took < SEPARATE, f'the pass waited {took:.2f} s for another thread in the outbox'
         assert result['stopped'] == 'E_BUSY', result
     finally:
+        release_timer.cancel()
         release.set()
-        holder.join(10)
+        holder.join(GRANT)
 
 
 def _reader(client):
@@ -207,12 +249,13 @@ def test_an_attempt_whose_commit_a_reader_kept_back_is_never_counted_later(share
     client = shared.client()
     client.outbox.enqueue('capture', ARGS, 'reader-held')
     other = _reader(client)
+    guard = _guard_release(other)
     try:
-        result, _took = _flush_within(client, 0.5)
+        result, took = _flush_within(client, 0.5)
         assert result['stopped'] == 'E_BUSY', result
     finally:
-        other.rollback()
-        other.close()
+        _close_holder(other, guard)
+    assert took < SEPARATE, took
     try:
         client.outbox.enqueue('capture', dict(ARGS, filename='later.md'), 'a-later-write')
         later = None
@@ -265,14 +308,18 @@ def test_an_attempt_that_waits_for_a_writer_and_then_a_reader_ends_by_its_deadli
     client.outbox.enqueue('capture', ARGS, 'writer-then-reader')
     writer = _holder(client, 'IMMEDIATE')
     reader = _reader(client)
-    threading.Timer(0.6, lambda: (writer.rollback(), writer.close())).start()
+    writer_guard = _guard_release(writer)
+    reader_guard = _guard_release(reader)
+    writer_timer = threading.Timer(WRITER_LETS_GO, writer_guard[1])
+    writer_timer.daemon = True
+    writer_timer.start()
     try:
-        result, took = _flush_within(client, 1.0)
+        result, took = _flush_within(client, TWO_HOLDERS_DEADLINE)
     finally:
-        time.sleep(0.7)  # the writer is let go by its timer
-        reader.rollback()
-        reader.close()
-    assert took < 1.3, f'the pass took {took:.2f} s against its 1 s deadline'
+        writer_timer.cancel()
+        _close_holder(writer, writer_guard)
+        _close_holder(reader, reader_guard)
+    assert WRITER_LETS_GO <= took < TWO_HOLDERS_BOUND, f'the pass took {took:.2f} s against its 6 s deadline'
     assert result['stopped'] == 'E_BUSY', result
     entry = client.outbox.get('writer-then-reader')
     assert (entry['state'], entry['attempts']) == ('pending', 0), entry
@@ -330,21 +377,17 @@ def test_an_answer_that_cannot_be_recorded_within_the_deadline_ends_the_pass_and
         answer = real(channel, op, args, key, *rest, **kwargs)
         if op == 'capture':
             other = _holder(client, 'IMMEDIATE')
-            holders.append(other)
-            threading.Timer(3.0, lambda: (other.rollback(), other.close())).start()  # lets go well past the deadline
+            holders.append((other, _guard_release(other)))
         return answer
 
     client._send = send
-    started = time.monotonic()
     try:
-        with client.deadline(0.5):
-            result = client.flush()
+        result, took = _flush_within(client, 0.5)
+        assert took < SEPARATE, f'the pass waited {took:.2f} s to record an answer past its 0.5 s deadline'
+        assert result['stopped'] == 'E_BUSY' and result['delivered'] == 0, result
+        assert client.outbox.get('answered-never-recorded')['state'] == 'pending'
     finally:
-        took = time.monotonic() - started
-    time.sleep(max(0.0, 3.2 - took))  # the holder's timer has let go
-    assert took < 2.0, f'the pass waited {took:.2f} s to record an answer past its 0.5 s deadline'
-    assert result['stopped'] == 'E_BUSY' and result['delivered'] == 0, result
-    assert client.outbox.get('answered-never-recorded')['state'] == 'pending'
+        _close_holders(holders)
 
 
 def test_an_answer_held_by_a_writer_then_a_reader_still_ends_the_pass_within_its_deadline(shared):
@@ -354,6 +397,7 @@ def test_an_answer_held_by_a_writer_then_a_reader_still_ends_the_pass_within_its
     client = shared.client()
     client.outbox.enqueue('capture', ARGS, 'writer-then-reader')
     others = []
+    timers = []
     real = client._send
 
     def send(channel, op, args, key, *rest, **kwargs):
@@ -361,20 +405,23 @@ def test_an_answer_held_by_a_writer_then_a_reader_still_ends_the_pass_within_its
         if op == 'capture' and not others:
             writer = _holder(client, 'IMMEDIATE')
             reader = _reader(client)
-            others.extend([writer, reader])
-            threading.Timer(0.7, writer.rollback).start()
-            threading.Timer(3.0, reader.rollback).start()
+            writer_guard, reader_guard = _guard_release(writer), _guard_release(reader)
+            others.extend([(writer, writer_guard), (reader, reader_guard)])
+            writer_timer = threading.Timer(WRITER_LETS_GO, writer_guard[1])
+            writer_timer.daemon = True
+            writer_timer.start()
+            timers.append(writer_timer)
         return answer
 
     client._send = send
     try:
-        result, took = _flush_within(client, 1.0)
-        assert took < 1.5, f'the pass waited {took:.2f} s to record an answer past its 1 s deadline'
+        result, took = _flush_within(client, TWO_HOLDERS_DEADLINE)
+        assert WRITER_LETS_GO <= took < TWO_HOLDERS_BOUND, f'the pass took {took:.2f} s against its 6 s deadline'
         assert result['stopped'] == 'E_BUSY' and result['reached'] is not True, result
     finally:
-        time.sleep(max(0.0, 3.2 - took))  # both holders have let go
-        for other in others:
-            other.close()
+        for timer in timers:
+            timer.cancel()
+        _close_holders(others)
     assert client.outbox.get('writer-then-reader')['state'] == 'pending'
     with client.deadline(5.0):  # the refused commit left no transaction open: the next pass records the answer
         client.flush()

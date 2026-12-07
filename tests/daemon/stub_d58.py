@@ -66,7 +66,8 @@ def main(argv):
                 link._reply(header["id"], {"recycle": True})
             return
         if op == "admin.stop" and core == "state":
-            marker(scratch, "state.admin-stop").touch()
+            # When it came, on the system-wide monotonic clock the test reads too.
+            marker(scratch, "state.admin-stop").write_text(repr(time.monotonic()))
             if "--cut-stderr-at-stop" in options:
                 os.write(2, b"core output cut short")  # as a stack dump killed part way leaves it
             if "--hold-admin-stop" in options:

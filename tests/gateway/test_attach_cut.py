@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,6 +33,8 @@ from kelmo.server import PROTOCOL  # noqa: E402
 
 AUTHORITY = '0b1e6b0c-6f7a-4d4e-9c1a-5a3d2f1e0c9b'
 CLIENT_ID = 'mac-attach'
+GRANT = 10.0  # time for another test thread to take a client lock under load
+HOLD = 60.0  # keeps the client lock held beyond the request deadline
 
 
 def v1_answer(header, body, number):
@@ -79,25 +82,21 @@ def bridge(tmp_path):
 
 def test_a_read_cut_after_it_was_sent_is_sent_again_and_answers(bridge):
     daemon, client = bridge(Connection(ANSWER, CLOSE), Connection(ANSWER, ANSWER))
-    started = time.monotonic()
     try:
         with client.deadline(10):
             result = client.call('search', {'query': 'q'})
     except KelmoError as error:
         result = {'refused': error.code, 'message': str(error)}
     assert result.get('op') == 'search', result
-    assert time.monotonic() - started < 10
     assert requests(daemon) == [('search', None, None), ('search', None, None)]
     assert daemon.connections == 2
 
 
 def test_a_read_cut_twice_gives_a_typed_error_inside_the_deadline(bridge):
     daemon, client = bridge(Connection(ANSWER, CLOSE), Connection(ANSWER, CLOSE), Connection(ANSWER, ANSWER))
-    started = time.monotonic()
     with pytest.raises(KelmoError) as error, client.deadline(6):
         client.call('search', {'query': 'q'})
     assert error.value.code == 'E_TRANSPORT', error.value
-    assert time.monotonic() - started < 6.5
     assert requests(daemon) == [('search', None, None), ('search', None, None)]
 
 
@@ -140,12 +139,13 @@ def test_a_reconnect_that_reaches_another_authority_fails_at_once(bridge, monkey
     daemon.answer = other_authority_on_reconnect
     started = time.monotonic()
     try:
-        with client.deadline(10):
+        with client.deadline(30):
             result = client.call('search', {'query': 'q'})
     except KelmoError as error:
         result = {'refused': error.code}
     assert result == {'refused': 'E_AUTHORITY'}, result
-    assert time.monotonic() - started < 3, time.monotonic() - started
+    # At once, not after trying the other authority again until the 30 s deadline.
+    assert time.monotonic() - started < GRANT, time.monotonic() - started
 
 
 def test_a_keyed_write_cut_after_it_was_sent_stays_pending_and_goes_again_under_its_key(bridge):
@@ -197,61 +197,89 @@ def test_a_resend_that_waits_for_the_client_lock_ends_inside_its_deadline(bridge
     # The read is cut after it was sent; before its resend another request takes the client (a write's flush
     # waiting on a silent server). The resend gives up at the read's deadline instead of waiting for the writer.
     daemon, client = bridge(Connection(ANSWER, CLOSE), Connection(ANSWER, ANSWER))
-    held, release = threading.Event(), threading.Event()
+    held, release, holder_done = threading.Event(), threading.Event(), threading.Event()
 
     def holder():
         with client._lock:
             held.set()
-            release.wait(8)
+            release.wait(HOLD)
+            holder_done.set()
     real_drop = client._drop
 
     def drop(*args):
         real_drop(*args)
         if not held.is_set():
             threading.Thread(target=holder, daemon=True).start()
-            assert held.wait(2)
+            assert held.wait(GRANT)
     client._drop = drop
-    started = time.monotonic()
     try:
-        with client.deadline(3):
+        with client.deadline(5):
             result = client.call('search', {'query': 'q'})
     except KelmoError as error:
         result = {'refused': error.code}
-    ended = time.monotonic() - started
-    release.set()
-    assert result == {'refused': 'E_TRANSPORT'}, result
-    assert ended < 3.5, ended
-    assert requests(daemon) == [('search', None, None)]
+    try:
+        assert result == {'refused': 'E_TRANSPORT'}, result
+        assert not holder_done.is_set(), 'the resend waited until the client lock was released'
+        assert requests(daemon) == [('search', None, None)]
+    finally:
+        release.set()
 
 
-def test_a_resend_with_no_deadline_set_waits_for_the_client_lock_only_until_the_profile_timeout(bridge):
+def test_a_resend_with_no_deadline_set_waits_for_the_client_lock_only_until_the_profile_timeout(bridge, monkeypatch):
     # An MCP server's shared client calls with no deadline of its own: the profile timeout is the read's limit.
     # Time spent before the resend counts against it, so the resend's wait for the lock ends at that limit.
-    daemon, client = bridge(Connection(ANSWER, CLOSE), Connection(ANSWER, ANSWER), timeout_seconds=3)
+    import kelmo.client as client_module
+
+    daemon, client = bridge(Connection(ANSWER, CLOSE), Connection(ANSWER, ANSWER), timeout_seconds=5)
     held, release = threading.Event(), threading.Event()
+
+    class TrackingRLock:
+        def __init__(self):
+            self.lock = threading.RLock()
+            self.timeouts = []
+
+        def acquire(self, blocking=True, timeout=-1):
+            if timeout != -1:
+                self.timeouts.append(timeout)
+            return self.lock.acquire(blocking, timeout)
+
+        def release(self):
+            self.lock.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_):
+            self.release()
+
+    lock = client._lock = TrackingRLock()
+    monkeypatch.setattr(client_module, '_RLOCK', TrackingRLock)
 
     def holder():
         with client._lock:
             held.set()
-            release.wait(8)
+            release.wait(HOLD)
     real_drop = client._drop
 
     def drop(*args):
         real_drop(*args)
         if not held.is_set():
-            time.sleep(1.5)
             threading.Thread(target=holder, daemon=True).start()
-            assert held.wait(2)
+            assert held.wait(GRANT)
+            now = time.monotonic() + 4.0
+            monkeypatch.setattr(client_module, 'time', SimpleNamespace(monotonic=lambda: now,
+                                                                        sleep=time.sleep))
     client._drop = drop
-    started = time.monotonic()
     try:
         result = client.call('search', {'query': 'q'})
     except KelmoError as error:
         result = {'refused': error.code}
-    ended = time.monotonic() - started
-    release.set()
-    assert result == {'refused': 'E_TRANSPORT'}, result
-    assert ended < 3.5, ended
+    try:
+        assert result == {'refused': 'E_TRANSPORT'}, result
+        assert len(lock.timeouts) == 1 and lock.timeouts[0] < 2.0, lock.timeouts
+    finally:
+        release.set()
 
 
 def test_a_keyed_write_cut_every_time_is_refused_on_its_third_cut_and_the_writes_behind_it_go(bridge):

@@ -12,7 +12,11 @@ from kelmo.client import Busy, MuxChannel, SharedClient, StdioChannel, Unbound, 
 from kelmo.config import ClientProfile
 
 PEER = Path(__file__).with_name('mux_peer.py')
+BARRIER_PEER = Path(__file__).with_name('mux_barrier_peer.py')
 AUTHORITY = '00000000-0000-4000-8000-0000000c11e7'
+GRANT = 10.0  # gives a test thread or child process time to reach its synchronization point under load
+HOLD = 60.0  # a peer stays silent past a request deadline, released by its own timeout or client close
+SEPARATE = 15.0  # leaves room for a bounded request to return before cleanup
 
 
 @pytest.fixture
@@ -20,9 +24,10 @@ def client_for(tmp_path):
     """Builds a multiplexing client whose channel command is the peer with the given arguments."""
     opened = []
 
-    def build(*arguments):
+    def build(*arguments, peer=PEER):
         root = tmp_path / f'client-{len(opened)}'
-        prepare_profile(root, AUTHORITY, [sys.executable, str(PEER), '--authority', AUTHORITY, *arguments])
+        prepare_profile(root, AUTHORITY, [sys.executable, str(peer), '--authority', AUTHORITY, *arguments],
+                        timeout_seconds=GRANT)
         client = SharedClient(ClientProfile.load(root), multiplex=True)
         opened.append(client)
         return client
@@ -45,7 +50,7 @@ def in_thread(function, *args):
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
 
-    def wait(timeout=10):
+    def wait(timeout=SEPARATE):
         thread.join(timeout)
         assert not thread.is_alive(), 'the call is still blocked'
         return outcome[0]
@@ -54,21 +59,30 @@ def in_thread(function, *args):
     return wait
 
 
-def test_two_reads_overlap_on_one_channel(client_for):
-    client = client_for()
-    client.call('search', {})  # the channel is open before the clock starts
+def test_two_reads_overlap_on_one_channel(client_for, tmp_path):
+    first_seen = tmp_path / 'first-request-seen'
+    client = client_for('--first-seen', str(first_seen), peer=BARRIER_PEER)
+    client._connect()  # open the channel before the first read
     channel = client._channel
     assert isinstance(channel, MuxChannel)
 
-    started = time.monotonic()
-    first = in_thread(client.call, 'search', {'delay': 0.6, 'n': 1})
-    second = in_thread(client.call, 'search', {'delay': 0.6, 'n': 2})
-    answers = [first()['echo']['n'], second()['echo']['n']]
-    elapsed = time.monotonic() - started
+    def wait_for_file(path, timeout=GRANT):
+        end = time.monotonic() + timeout
+        while not path.exists():
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.01)
+        return True
+
+    def call(number):
+        return client.call('search', {'n': number})
+
+    first = in_thread(call, 1)
+    assert wait_for_file(first_seen), 'the peer did not receive the first call'
+    second = in_thread(call, 2)
+    answers = [first(timeout=SEPARATE)['echo']['n'], second(timeout=SEPARATE)['echo']['n']]
 
     assert answers == [1, 2]
-    # One after the other they take 1.2 s; together about 0.6 s. The margin covers a loaded machine.
-    assert elapsed < 1.0
     assert client._channel is channel
 
 
@@ -76,13 +90,13 @@ def test_a_read_does_not_wait_for_the_owner_of_the_outbox(client_for):
     client = client_for()
     with client._lock:
         read = in_thread(client.call, 'search', {'n': 1})
-        assert read(timeout=5)['echo'] == {'n': 1}
+        assert read(timeout=GRANT)['echo'] == {'n': 1}
 
 
 def test_a_flush_with_nothing_queued_does_not_wait_for_the_owner_either(client_for):
     client = client_for()
     with client._lock:
-        flushed = in_thread(client.flush)(timeout=5)
+        flushed = in_thread(client.flush)(timeout=GRANT)
     assert flushed == {'delivered': 0, 'refused': [], 'pending': 0, 'stopped': None, 'reached': None}
 
 
@@ -112,8 +126,8 @@ def test_a_read_past_its_deadline_fails_alone_and_the_channel_stays(client_for):
     client.call('search', {})
     channel = client._channel
 
-    with pytest.raises(Unbound) as late, client.deadline(0.3):
-        client.call('search', {'delay': 3})
+    with pytest.raises(Unbound) as late, client.deadline(2.0):
+        client.call('search', {'delay': HOLD})
 
     assert late.value.code == 'E_TRANSPORT'
     assert client._channel is channel
@@ -126,8 +140,8 @@ def test_a_channel_that_stops_answering_is_replaced(client_for):
     channel = client._channel
 
     for _ in range(MuxChannel.STALL_TIMEOUTS):
-        with pytest.raises(Unbound), client.deadline(0.2):
-            client.call('search', {'delay': 30})
+        with pytest.raises(Unbound), client.deadline(2.0):
+            client.call('search', {'delay': HOLD})
 
     assert client._channel is None
     assert not channel.alive
@@ -139,7 +153,7 @@ def test_a_channel_whose_process_ended_is_replaced_on_the_next_read(client_for):
     client = client_for('--die-after', '2')  # the hello and one read
     assert client.call('search', {'n': 1})['echo'] == {'n': 1}
     channel = client._channel
-    channel.process.wait(timeout=5)
+    channel.process.wait(timeout=GRANT)
 
     assert client.call('search', {'n': 2})['echo'] == {'n': 2}
     assert client._channel is not channel

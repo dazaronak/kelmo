@@ -2,7 +2,6 @@
 its deadline, whether it was made before the outgoing calls were failed, after them, or after the socket closed."""
 import socket
 import threading
-import time
 import uuid
 from concurrent.futures import wait
 
@@ -13,6 +12,10 @@ from archive_core_support import Peer
 from kelmo.core.context import Context
 from kelmo.core.corelink import CoreLink
 
+# A refused call must finish before its 30 s context deadline; a slow test thread gets 10 s to observe it.
+GRANT = 10.0
+HOLD = 60.0
+
 
 def finishing_link():
     """A link whose `_finish` is held after it failed the open calls and before it closed the socket."""
@@ -22,7 +25,7 @@ def finishing_link():
 
     def wait_stopped():
         finishing.set()
-        release.wait(30)
+        release.wait(HOLD)
 
     link.wait_stopped = wait_stopped
     serving = threading.Thread(target=link.serve, daemon=True)
@@ -40,7 +43,7 @@ def call(link):
         pytest.fail(f'call() raised {error!r} instead of returning a future')
 
 
-def failure(future, seconds=2):
+def failure(future, seconds=GRANT):
     wait([future], timeout=seconds)
     assert future.done(), 'the call was left to its 30 s deadline'
     error = future.exception()
@@ -51,10 +54,8 @@ def test_a_call_made_after_the_channel_finished_fails_at_once():
     parent, link, serving, finishing, release = finishing_link()
     try:
         parent.shutdown(socket.SHUT_WR)  # kelmod's end stops: the reader sees the end and the channel finishes
-        assert finishing.wait(30)
-        start = time.monotonic()
+        assert finishing.wait(GRANT)
         assert failure(call(link)) == 'E_TRANSPORT'
-        assert time.monotonic() - start < 2
     finally:
         release.set()
         parent.close()
@@ -66,7 +67,7 @@ def test_a_call_made_before_the_channel_finished_fails_with_e_transport():
     try:
         future = call(link)
         parent.shutdown(socket.SHUT_WR)
-        assert finishing.wait(30)
+        assert finishing.wait(GRANT)
         assert failure(future) == 'E_TRANSPORT'
     finally:
         release.set()
@@ -78,7 +79,7 @@ def test_a_call_made_after_the_socket_closed_fails_with_e_transport():
     parent, link, serving, finishing, release = finishing_link()
     try:
         parent.shutdown(socket.SHUT_WR)
-        assert finishing.wait(30)
+        assert finishing.wait(GRANT)
         release.set()
         serving.join(30)
         assert not serving.is_alive()

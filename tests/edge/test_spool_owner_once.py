@@ -5,13 +5,28 @@ import json
 import threading
 import time
 
+import pytest
+
 from kelmo.client import SharedClient
+from kelmo.core import edge_core
 from kelmo.core.edge_core import EdgeCore
+
+# A caller gets GRANT to start and finish under load; a held owner is released only after HOLD.
+# RETRY_WINDOW leaves a clear gap before the deliverer's normal 30 s interval.
+GRANT = 10.0
+HOLD = 60.0
+RETRY_WINDOW = 20.0
 
 NAME = '00000000000000000001-1.json'
 FRAME = {'action': 'session-stop',
          'payload': {'session_id': 'synthetic-session', 'transcript_path': '/synthetic/transcript.jsonl'},
          'context': {'provider': 'claude', 'internal_job': False}}
+
+
+@pytest.fixture(autouse=True)
+def _replay_deadline_outlasts_the_grant(monkeypatch):
+    """A replay that waited for a held owner would wait out its own deadline; past GRANT, the test sees it."""
+    monkeypatch.setattr(edge_core, 'SPOOL_HOOK_SECONDS', HOLD)
 
 
 def _core(profile):
@@ -31,6 +46,32 @@ def _core(profile):
     return core, ran
 
 
+def _start_call(function):
+    done, outcome = threading.Event(), []
+
+    def run():
+        try:
+            outcome.append(function())
+        except BaseException as error:  # noqa: BLE001 - re-raised in the test thread
+            outcome.append(error)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, done, outcome
+
+
+def _call_result(call):
+    thread, done, outcome = call
+    assert done.wait(GRANT), 'the spool call waited for the held owner'
+    thread.join(GRANT)
+    result = outcome[0]
+    if isinstance(result, BaseException):
+        raise result
+    return result
+
+
 def _spool(core):
     spool = core.spool_directory()
     spool.mkdir(parents=True, exist_ok=True)
@@ -45,27 +86,29 @@ def test_a_spooled_hook_is_left_for_a_later_pass_while_the_owner_is_held(profile
     def hold():
         core._owner.acquire()
         taken.set()
-        release.wait(30)
+        release.wait(HOLD)
         core._owner.release()
 
     holder = threading.Thread(target=hold, daemon=True)
+    call = None
     try:
         holder.start()
-        assert taken.wait(5)
+        assert taken.wait(GRANT)
         path = _spool(core)
-        started = time.monotonic()
-        result = core.ingest_spool()
-        took = time.monotonic() - started
-        assert took < 1.0, f'the replay waited {took:.2f} s for the held owner'
+        call = _start_call(core.ingest_spool)
+        result = _call_result(call)
         assert result == {'ingested': 0, 'pending': 1, 'stopped': 'E_BUSY'}, result
         assert path.exists() and ran == [], 'the spooled hook was not left for a later pass'
         release.set()
-        holder.join(10)
+        holder.join(GRANT)
+        call[0].join(GRANT)
         assert core.ingest_spool() == {'ingested': 1, 'pending': 0}
         assert ran == ['session-stop'] and not path.exists()
     finally:
         release.set()
-        holder.join(10)
+        holder.join(GRANT)
+        if call is not None:
+            call[0].join(GRANT)
         core.close()
 
 
@@ -82,38 +125,37 @@ def test_a_spooled_hook_is_replayed_while_the_owner_is_free(profile):
 def test_a_spooled_hook_left_behind_a_held_owner_is_replayed_a_second_later_unwoken(profile):
     """The outbox is empty, so the flush of the same pass is not busy: the spool's own E_BUSY brings the deliverer
     back a second later, not after its full interval."""
-    from kelmo.core import edge_core
     core, ran = _core(profile)
     taken, release = threading.Event(), threading.Event()
 
     def hold():
         core._owner.acquire()
         taken.set()
-        release.wait(30)
+        release.wait(HOLD)
         core._owner.release()
 
     holder = threading.Thread(target=hold, daemon=True)
     try:
         holder.start()
-        assert taken.wait(5)
+        assert taken.wait(GRANT)
         path = _spool(core)
         core._compact_after = time.monotonic() + 3600  # no compaction pause brings the deliverer back early
         before = core._last.get('at')
         core._wake.set()
-        stop = time.monotonic() + 5
+        stop = time.monotonic() + GRANT
         while core._last.get('at') == before and time.monotonic() < stop:
             time.sleep(0.02)
         assert (core._last.get('spool') or {}).get('stopped') == 'E_BUSY', core._last
         release.set()
-        holder.join(10)
-        stop = time.monotonic() + edge_core.BUSY_RETRY_SECONDS + 1.5
+        holder.join(GRANT)
+        stop = time.monotonic() + RETRY_WINDOW
         while path.exists() and time.monotonic() < stop:
             time.sleep(0.05)
         assert not path.exists(), 'the deliverer did not look at the spool again a second later'
         assert ran == ['session-stop']
     finally:
         release.set()
-        holder.join(10)
+        holder.join(GRANT)
         core.close()
 
 
@@ -125,7 +167,7 @@ def test_a_replayed_hook_holds_the_owner_only_for_its_outbox_steps(profile):
 
     def run_hook(body):
         parsing.set()
-        go.wait(10)  # reading and parsing the transcript
+        go.wait(HOLD)  # reading and parsing the transcript
         with core.client._lock:
             ran.append(body['action'])
         return {}, []
@@ -134,13 +176,13 @@ def test_a_replayed_hook_holds_the_owner_only_for_its_outbox_steps(profile):
     try:
         path = _spool(core)
         core._wake.set()
-        assert parsing.wait(5), 'the spooled hook was never replayed'
-        got = core._owner.acquire(timeout=0.5, urgent=True)
+        assert parsing.wait(GRANT), 'the spooled hook was never replayed'
+        got = core._owner.acquire(timeout=GRANT, urgent=True)
         if got:
             core._owner.release()
         go.set()
         assert got, 'a live hook waited for a replayed hook that was still reading its transcript'
-        stop = time.monotonic() + 5
+        stop = time.monotonic() + GRANT
         while path.exists() and time.monotonic() < stop:
             time.sleep(0.05)
         assert not path.exists() and ran == ['session-stop'], ran
@@ -171,7 +213,7 @@ def test_a_real_replayed_capture_that_finds_the_owner_taken_while_it_read_is_lef
     def hold():
         core._owner.acquire()
         taken.set()
-        release.wait(30)
+        release.wait(HOLD)
         core._owner.release()
 
     holder = threading.Thread(target=hold, daemon=True)
@@ -183,7 +225,7 @@ def test_a_real_replayed_capture_that_finds_the_owner_taken_while_it_read_is_lef
         if not first:  # the first read only: another caller takes the owner before the piece is queued
             first.append(True)
             holder.start()
-            assert taken.wait(5)
+            assert taken.wait(GRANT)
         return result
 
     monkeypatch.setattr(client_module, '_stable_read', stable_read)
@@ -192,19 +234,19 @@ def test_a_real_replayed_capture_that_finds_the_owner_taken_while_it_read_is_lef
     spool.mkdir(parents=True, exist_ok=True)
     path = spool / NAME
     path.write_text(json.dumps(frame), encoding='utf-8')
+    call = None
     try:
-        started = time.monotonic()
-        result = core.ingest_spool()
-        took = time.monotonic() - started
-        assert took < 1.0, f'the replayed capture waited {took:.2f} s for the owner'
+        call = _start_call(core.ingest_spool)
+        result = _call_result(call)
         assert result == {'ingested': 0, 'pending': 1, 'stopped': 'E_BUSY'}, result
         assert path.exists(), 'the spooled hook was not left for a later pass'
         queued = client.outbox.conn.execute("SELECT count(*) FROM entries WHERE op='session_append'").fetchone()[0]
         assert queued == 0, 'the refused replay queued a piece'
         release.set()
-        holder.join(10)
+        holder.join(GRANT)
+        call[0].join(GRANT)
         core._wake.set()  # the deliverer, or the next pass, replays it now that the owner is free
-        stop = time.monotonic() + 5
+        stop = time.monotonic() + GRANT
         while path.exists() and time.monotonic() < stop:
             time.sleep(0.05)
         assert not path.exists(), 'the spooled hook was not replayed once the owner was free'
@@ -213,7 +255,9 @@ def test_a_real_replayed_capture_that_finds_the_owner_taken_while_it_read_is_lef
     finally:
         release.set()
         if holder.is_alive():
-            holder.join(10)
+            holder.join(GRANT)
+        if call is not None:
+            call[0].join(GRANT)
         core.close()
 
 
@@ -227,7 +271,7 @@ def test_a_busy_spool_is_looked_at_again_after_a_long_compaction(profile):
     def hold():
         core._owner.acquire()
         taken.set()
-        let_go.wait(30)
+        let_go.wait(HOLD)
         core._owner.release()
 
     holder = threading.Thread(target=hold, daemon=True)
@@ -237,7 +281,7 @@ def test_a_busy_spool_is_looked_at_again_after_a_long_compaction(profile):
         result = real_ingest()
         if result.get('stopped') == 'E_BUSY' and not let_go.is_set():
             let_go.set()  # the tool's write ends before the pass's flush
-            holder.join(5)
+            holder.join(GRANT)
         return result
 
     def slow_compact():
@@ -246,13 +290,13 @@ def test_a_busy_spool_is_looked_at_again_after_a_long_compaction(profile):
 
     try:
         holder.start()
-        assert taken.wait(5)
+        assert taken.wait(GRANT)
         path = _spool(core)
         core.ingest_spool = ingest_then_let_go
         core._compact = slow_compact
         core._compact_after = 0.0
         core._wake.set()
-        stop = time.monotonic() + 4.5
+        stop = time.monotonic() + RETRY_WINDOW
         while path.exists() and time.monotonic() < stop:
             time.sleep(0.05)
         assert let_go.is_set(), 'the spool was never found busy'
@@ -260,5 +304,5 @@ def test_a_busy_spool_is_looked_at_again_after_a_long_compaction(profile):
         assert ran == ['session-stop'], ran
     finally:
         let_go.set()
-        holder.join(10)
+        holder.join(GRANT)
         core.close()

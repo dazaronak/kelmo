@@ -624,30 +624,45 @@ def test_execute_normalizes_launch_failure(tmp_path, kind):
     assert str(path) not in str(raised.value)
 
 
-def test_execute_timeout_cleans_up_child_process_group(tmp_path):
+def gone_within(pid, seconds):
+    """Whether `pid` is gone within `seconds`. A killed process reparented to init stays a zombie only until init
+    reaps it, which signal 0 sees as gone."""
     import os
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def kill_quietly(pid_file):
+    import os
+    import signal
+    try:
+        os.kill(int(pid_file.read_text()), signal.SIGKILL)
+    except (FileNotFoundError, ProcessLookupError, ValueError):
+        pass
+
+
+def test_execute_timeout_cleans_up_child_process_group(tmp_path):
     from kelmo.daemon import execute
     pid_file = tmp_path / 'child.pid'
-    survived = tmp_path / 'child-survived.txt'
-    # The grandchild proves it survived by writing a file: a killed one can stay a zombie until init reaps it,
-    # and signal 0 still reaches a zombie.
-    child = f"import pathlib,time;time.sleep(1.5);pathlib.Path({str(survived)!r}).write_text('alive')"
+    # The 3 s timeout leaves a loaded runner time to start both interpreters; the grandchild would outlive the
+    # test by far if the group were not killed.
     body = ("import subprocess,sys,time\n"
-            f"p=subprocess.Popen([sys.executable,'-c',{child!r}])\n"
+            "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)'])\n"
             f"open({str(pid_file)!r},'w').write(str(p.pid))\n"
-            "time.sleep(30)\n")
+            "time.sleep(120)\n")
     with pytest.raises(KelmoError):
-        execute(executor(tmp_path, body), {}, timeout=1.0)
+        execute(executor(tmp_path, body), {}, timeout=3.0)
     try:
         assert pid_file.exists(), 'the grandchild was never started'
-        __import__('time').sleep(2)
-        assert not survived.exists()
+        assert gone_within(int(pid_file.read_text()), 10), 'the grandchild outlived the executor group'
     finally:
-        if pid_file.exists():
-            try:
-                os.kill(int(pid_file.read_text()), __import__('signal').SIGKILL)
-            except (ProcessLookupError, ValueError):
-                pass
+        kill_quietly(pid_file)
 
 
 def test_a_termination_during_the_spawn_still_kills_the_executor_group(tmp_path, monkeypatch):
@@ -657,25 +672,32 @@ def test_a_termination_during_the_spawn_still_kills_the_executor_group(tmp_path,
     import time
     from kelmo.daemon import execute
     from kelmo.executor import termination_forwarding
-    survived = tmp_path / 'survived.txt'
-    body = f"import pathlib,time;time.sleep(1.0);pathlib.Path({str(survived)!r}).write_text('alive')\n"
+    body = "import time\ntime.sleep(120)\n"  # an executor left alive would outlive the test by far
     real_popen = subprocess.Popen
+    spawned = []
 
     def popen_then_terminate(*args, **kwargs):
         # The executor is running, but the spawn has not returned yet: the window a terminated parent hits when
         # it is slow to read the exec result.
         process = real_popen(*args, **kwargs)
+        spawned.append(process.pid)
         os.kill(os.getpid(), signal.SIGTERM)
         time.sleep(0.1)
         return process
 
     monkeypatch.setattr(subprocess, 'Popen', popen_then_terminate)
-    with pytest.raises(KelmoError) as raised:
-        with termination_forwarding():
-            execute(executor(tmp_path, body), {}, timeout=10)
-    assert raised.value.code == 'E_EXECUTOR'
-    time.sleep(1.5)
-    assert not survived.exists()
+    try:
+        with pytest.raises(KelmoError) as raised:
+            with termination_forwarding():
+                execute(executor(tmp_path, body), {}, timeout=10)
+        assert raised.value.code == 'E_EXECUTOR'
+        assert spawned and gone_within(spawned[0], 10), 'the executor outlived the termination'
+    finally:
+        for pid in spawned:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def test_a_member_left_in_the_group_after_its_leader_is_reaped_is_killed(tmp_path):
@@ -717,49 +739,39 @@ def test_a_member_left_in_the_group_after_its_leader_is_reaped_is_killed(tmp_pat
 
 @pytest.mark.parametrize("successful", [False, True])
 def test_execute_cleans_group_after_parent_exits(tmp_path, successful):
-    import os
+    """The executor leaves a child behind and exits. Successful: the child's streams are closed, the answer comes
+    and execute returns it. Not: the child keeps the executor's stdout open, so the answer never ends and the
+    timeout does. Either way the child goes with the group. The timeouts leave a loaded runner time to start
+    both interpreters; a child left alive would outlive the test by far."""
     from kelmo.daemon import execute
     pid_file = tmp_path / 'orphan-child.pid'
-    survived = tmp_path / 'child-survived.txt'
-    child = f"import pathlib,time;time.sleep(0.8);pathlib.Path({str(survived)!r}).write_text('alive')"
     streams = ",stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL" if successful else ""
     body = ("import subprocess,sys\n"
-            f"p=subprocess.Popen([sys.executable,'-c',{child!r}]{streams})\n"
+            f"p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']{streams})\n"
             f"open({str(pid_file)!r},'w').write(str(p.pid))\n"
             "print('{}')\n")
-    if successful:
-        assert execute(executor(tmp_path, body), {}, timeout=0.2) == {}
-    else:
-        with pytest.raises(KelmoError) as raised:
-            execute(executor(tmp_path, body), {}, timeout=0.2)
-        assert raised.value.code == 'E_EXECUTOR'
-    child_pid = int(pid_file.read_text())
     try:
-        # No fixed wait: the child is gone within the deadline, so it can never write its file later.
-        end = __import__('time').monotonic() + 5
-        while True:
-            try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
-                break
-            assert __import__('time').monotonic() < end, 'the child outlived its parent group'
-            __import__('time').sleep(0.02)
-        assert not survived.exists()
+        if successful:
+            assert execute(executor(tmp_path, body), {}, timeout=30) == {}
+        else:
+            with pytest.raises(KelmoError) as raised:
+                execute(executor(tmp_path, body), {}, timeout=3.0)
+            assert raised.value.code == 'E_EXECUTOR'
+        assert gone_within(int(pid_file.read_text()), 10), 'the child outlived its parent group'
     finally:
-        try:
-            os.kill(child_pid, __import__('signal').SIGKILL)
-        except ProcessLookupError:
-            pass
+        kill_quietly(pid_file)
 
 
 def test_execute_timeout_includes_wait_after_child_closes_pipes(tmp_path):
+    """The executor closes its streams and lives on for two minutes: the call ends at its 1 s timeout, not when
+    the executor exits."""
     from kelmo.daemon import execute
-    argv = executor(tmp_path, 'import os,time\nos.close(1)\nos.close(2)\ntime.sleep(1)')
-    started = __import__('time').monotonic()
+    argv = executor(tmp_path, 'import os,time\nos.close(1)\nos.close(2)\ntime.sleep(120)')
+    started = time.monotonic()
     with pytest.raises(KelmoError) as raised:
-        execute(argv, {}, timeout=0.2)
+        execute(argv, {}, timeout=1.0)
     assert raised.value.code == 'E_EXECUTOR'
-    assert __import__('time').monotonic() - started < 0.5
+    assert time.monotonic() - started < 30
 
 
 def test_sigterm_interrupts_idle_poll_wait(tmp_path):

@@ -20,12 +20,21 @@ from kelmo.cli import main
 from kelmo.config import Config
 from kelmo.errors import KelmoError
 from kelmo.journal import Journal
-from kelmo.session_control import capture_hook, inspect
+from kelmo.session_control import SESSION_END_SECONDS, capture_hook, inspect
 from kelmo.sessions import Sessions
 from test_session_control import configured
 
-# What `kelmod hook` gives a capture hook (`CAPTURE_DEADLINE` in rust/crates/kelmod/src/hook.rs).
-HOOK_DEADLINE = 7.0
+# Deadlines are the behavior under test; lock holders stay far beyond them so a loaded runner cannot choose the result.
+GRANT = 10.0
+HOLD = 30.0
+SEPARATE = 20.0
+# A session end ends at its own deadline, about 5 s; a deadline started over once would end near 10 s.
+SESSION_END_BOUND = SESSION_END_SECONDS * 1.5
+# A capture whose transaction opens when a writer lets go at 4 s, under a 6 s deadline: ending at the deadline
+# takes about 6 s; a wait started over when the writer let go would take about 10 s.
+LATE_DEADLINE = 6.0
+WRITER_LETS_GO = 4.0
+LATE_BOUND = 8.0
 
 
 def prepared(tmp_path):
@@ -58,6 +67,7 @@ def held(root, seconds, statement):
     finally:
         timer.cancel()
         release()
+        timer.join(GRANT)
         connection.close()
 
 
@@ -82,6 +92,7 @@ def intake_held(root, seconds):
         yield
     finally:
         timer.cancel()
+        timer.join(GRANT)
         fcntl.flock(stream, fcntl.LOCK_UN)
         stream.close()
 
@@ -190,12 +201,12 @@ def test_a_busy_intake_leaves_the_state_cores_journal_open(tmp_path):
 def test_a_session_end_under_a_journal_that_stays_busy_ends_inside_its_deadline(tmp_path, monkeypatch, capsys):
     root, source = prepared(tmp_path)
 
-    with journal_held(root, HOOK_DEADLINE + 3):
+    with journal_held(root, HOLD):
         code, printed, seconds = hook(root, source, 'session-end', monkeypatch, capsys)
 
     assert code != 0
     assert printed['ok'] is False and printed['error']['code'] == 'E_BUSY', printed
-    assert seconds < HOOK_DEADLINE, seconds
+    assert seconds < SESSION_END_BOUND, seconds
     assert final_jobs(root) == []
 
 
@@ -206,23 +217,32 @@ def test_a_session_end_under_an_exclusive_lock_ends_inside_its_deadline(tmp_path
     with lent(root) as journal:
         assert journal.conn.execute('PRAGMA journal_mode').fetchone()[0] != 'wal'
 
-    with held(root, HOOK_DEADLINE + 5, ['BEGIN EXCLUSIVE']):
+    with held(root, HOLD, ['BEGIN EXCLUSIVE']):
         code, printed, seconds = hook(root, source, 'session-end', monkeypatch, capsys)
 
     assert code != 0, printed
     assert printed['error']['code'] == 'E_BUSY', printed
-    assert seconds < HOOK_DEADLINE, seconds
+    assert seconds < SESSION_END_BOUND, seconds
 
 
 def test_stop_and_precompact_still_make_one_attempt(tmp_path, monkeypatch, capsys):
+    from kelmo import session_control
     root, source = prepared(tmp_path)
+    original = session_control._capture_once
+    attempts = []
 
+    def counted(*args, **kwargs):
+        attempts.append(args[6])  # the native event
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(session_control, '_capture_once', counted)
     for action in ('session-stop', 'session-checkpoint'):
-        with journal_held(root, 2.5):
+        with journal_held(root, HOLD):
             code, printed, seconds = hook(root, source, action, monkeypatch, capsys)
         assert code != 0, action
         assert printed['error']['code'] == 'E_BUSY', (action, printed)
-        assert seconds < 2.5, (action, seconds)  # gave up before the journal was free: no second attempt
+        assert seconds < SEPARATE, (action, seconds)  # gave up while the journal was still held
+    assert attempts == ['Stop', 'PreCompact'], attempts
     assert inspect(root)['jobs'] == []
 
 
@@ -253,13 +273,13 @@ def test_a_session_end_whose_journal_is_locked_while_it_reads_is_tried_again(tmp
     assert holders, 'the journal was never locked'
     assert (code, printed) == (0, {}), printed
     assert len(final_jobs(root)) == 1
-    assert seconds < HOOK_DEADLINE, seconds
+    assert seconds < SESSION_END_BOUND, seconds
 
 
 def test_a_session_end_whose_journal_is_locked_again_between_statements_ends_inside_its_deadline(
         tmp_path, monkeypatch, capsys):
     """The journal is locked when the hook starts and freed after 4.5 s; as soon as the intake opens it is locked
-    again for 5 s. No single wait of the attempt may run on past the hook's deadline."""
+    again until the test ends. No single wait of the attempt may run on past the hook's deadline."""
     root, source = prepared(tmp_path)
     original = Sessions.__init__
     again = []
@@ -267,7 +287,7 @@ def test_a_session_end_whose_journal_is_locked_again_between_statements_ends_ins
     def relocked(self, *args, **kwargs):
         original(self, *args, **kwargs)
         if not again:
-            holder = held(root, 5.0, ['BEGIN EXCLUSIVE'])
+            holder = held(root, HOLD, ['BEGIN EXCLUSIVE'])
             holder.__enter__()
             again.append(holder)
 
@@ -280,32 +300,46 @@ def test_a_session_end_whose_journal_is_locked_again_between_statements_ends_ins
             holder.__exit__(None, None, None)
 
     assert again, 'the journal was never locked again'
-    assert seconds < HOOK_DEADLINE, (seconds, printed)
+    assert seconds < SESSION_END_BOUND, (seconds, printed)
 
 
 def test_a_session_end_whose_intake_opened_late_still_ends_inside_its_deadline(tmp_path, monkeypatch):
-    """The state core's call: the attempt's intake opens 0.5 s before the hook's deadline and the journal stays
-    busy, so the capture has 0.5 s left, not a fresh 1.5 s."""
+    """A fake intake open leaves 0.5 s of the caller's deadline for capture, not a fresh 1.5 s."""
+    import types
+
+    from kelmo import session_control
+    from kelmo import sessions as sessions_module
+
     root, source = prepared(tmp_path)
-    began = time.monotonic()
-    deadline = began + HOOK_DEADLINE - 0.5
+    clock = [100.0]
+    fake_time = types.SimpleNamespace(monotonic=lambda: clock[0],
+                                      sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(session_control, 'time', fake_time)
+    monkeypatch.setattr(sessions_module, 'time', fake_time)
+    deadline = clock[0] + 2.5
     original = Sessions.__init__
+    budgets = []
 
     def late(self, *args, **kwargs):
         original(self, *args, **kwargs)
-        time.sleep(max(0.0, deadline - 0.5 - time.monotonic()))
+        clock[0] = deadline - 0.5
+
+    def busy_capture(self, _provider, _native_id, _source, _source_root, _event, **options):
+        budgets.append(options['time_budget'])
+        clock[0] += 0.1
+        raise KelmoError('E_BUSY', 'Synthetic busy journal.')
 
     monkeypatch.setattr(Sessions, '__init__', late)
-    with lent(root) as journal, journal_held(root, 30.0):
+    monkeypatch.setattr(Sessions, 'capture', busy_capture)
+    with lent(root) as journal:
         try:
             outcome = capture_hook(root, 'claude', 'session-end', payload(source), internal_job=False,
                                    journal=journal, deadline=deadline)
         except KelmoError as error:
             outcome = error
-        seconds = time.monotonic() - began
 
     assert isinstance(outcome, KelmoError) and outcome.code == 'E_BUSY', outcome
-    assert seconds < deadline - began + 0.2, seconds
+    assert budgets == [0.5], budgets
 
 
 def test_a_lent_journal_whose_commit_never_meets_a_free_reader_is_left_without_a_transaction(tmp_path,
@@ -322,7 +356,7 @@ def test_a_lent_journal_whose_commit_never_meets_a_free_reader_is_left_without_a
     def reading_parse(*args, **kwargs):
         result = original(*args, **kwargs)
         if not readers:
-            reader = journal_read(root, 6.0)
+            reader = journal_read(root, HOLD)
             reader.__enter__()
             readers.append(reader)
         return result
@@ -342,16 +376,15 @@ def test_a_lent_journal_whose_commit_never_meets_a_free_reader_is_left_without_a
 
 
 def test_a_session_end_with_little_time_left_still_makes_one_attempt(tmp_path, monkeypatch):
-    """A session end that reaches the journal with less time left than one pause (in the state core, after a long
-    wait for the baton) still tries once; a free journal captures it."""
+    """A session end with 2 s left, less than one pause, still makes its first attempt."""
     from kelmo import session_control
     root, source = prepared(tmp_path)
-    monkeypatch.setattr(session_control, 'SESSION_END_PAUSE', 1.0)
+    monkeypatch.setattr(session_control, 'SESSION_END_PAUSE', 3.0)
 
     with lent(root) as journal:
         try:
             result = capture_hook(root, 'claude', 'session-end', payload(source), internal_job=False,
-                                  journal=journal, deadline=time.monotonic() + 0.6)
+                                  journal=journal, deadline=time.monotonic() + 2.0)
         except KelmoError as error:
             result = error
 
@@ -360,26 +393,28 @@ def test_a_session_end_with_little_time_left_still_makes_one_attempt(tmp_path, m
 
 
 def test_a_session_end_that_could_not_try_again_after_the_pause_answers_at_once(tmp_path, monkeypatch):
-    """A busy attempt took 0.3 s and leaves about 0.35 s: after a 0.1 s pause, less would be left than the attempt
-    took, so no second attempt would be made. The hook answers busy then, with neither the pause nor another try."""
+    """A fake 0.3 s attempt leaves 0.35 s; after a 0.1 s pause, less than the attempt time remains."""
     import types
 
     from kelmo import session_control
     root, source = prepared(tmp_path)
+    clock = [100.0]
     attempts, pauses = [], []
 
     def busy_attempt(*args, **kwargs):
-        time.sleep(0.3)
-        attempts.append(time.monotonic())
+        clock[0] += 0.3
+        attempts.append(clock[0])
         raise KelmoError('E_BUSY', 'Session journal is busy; retry capture.')
 
     monkeypatch.setattr(session_control, '_bounded_attempt', busy_attempt)
-    # The hook's own clock, with its pauses recorded instead of judged by wall time.
-    monkeypatch.setattr(session_control, 'time', types.SimpleNamespace(
-        monotonic=time.monotonic, sleep=lambda seconds: (pauses.append(seconds), time.sleep(seconds))))
+    def sleep(seconds):
+        pauses.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(session_control, 'time', types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
     try:
         outcome = capture_hook(root, 'claude', 'session-end', payload(source), internal_job=False,
-                               deadline=time.monotonic() + 0.65)
+                               deadline=clock[0] + 0.65)
     except KelmoError as error:
         outcome = error
 
@@ -388,24 +423,26 @@ def test_a_session_end_that_could_not_try_again_after_the_pause_answers_at_once(
     assert pauses == [], pauses  # no pause after the last attempt
 
 
-def test_a_commit_that_meets_a_reader_late_in_an_attempt_ends_inside_its_deadline(tmp_path):
+def test_a_commit_that_meets_a_reader_late_in_an_attempt_ends_inside_its_deadline(tmp_path, monkeypatch):
     """The capture transaction opens late (a writer holds the journal) and its commit then meets a reader: the
-    commit waits only for what is left of the attempt, so the hook still answers by its deadline."""
+    commit waits only for what is left of the attempt, so the hook still answers by its deadline. The attempt's
+    budget and the hook's own limit are far longer, so only the caller's deadline can end it in time."""
+    from kelmo import session_control
     root, source = prepared(tmp_path)
-    deadline = 1.2
+    monkeypatch.setattr(session_control, 'SESSION_END_SECONDS', HOLD)
 
-    with lent(root) as journal, journal_read(root, 5.0), journal_held(root, 0.6):
+    with lent(root) as journal, journal_read(root, HOLD), journal_held(root, WRITER_LETS_GO):
         began = time.monotonic()
         try:
             outcome = capture_hook(root, 'claude', 'session-end', payload(source), internal_job=False,
-                                   journal=journal, deadline=began + deadline)
+                                   journal=journal, deadline=began + LATE_DEADLINE, time_budget=HOLD)
         except KelmoError as error:
             outcome = error
         seconds = time.monotonic() - began
         assert not journal.conn.in_transaction
 
     assert isinstance(outcome, KelmoError) and outcome.code == 'E_BUSY', outcome
-    assert seconds < deadline + 0.25, seconds
+    assert WRITER_LETS_GO <= seconds < LATE_BOUND, seconds
     assert final_jobs(root) == []
 
 
@@ -426,7 +463,7 @@ def test_a_session_end_that_must_migrate_the_schema_under_an_exclusive_lock_ends
     before = set(backups.glob('sessions-v2-*')) if backups.exists() else set()
     holder = sqlite3.connect(journal_path(root), isolation_level=None, check_same_thread=False)
     taken = threading.Event()
-    timer = threading.Timer(HOOK_DEADLINE + 5, lambda: holder.execute('ROLLBACK'))
+    timer = threading.Timer(HOLD, lambda: holder.execute('ROLLBACK'))
 
     class LockingUuid:
         """`uuid.uuid4()` names the backup file right before the backup starts: the lock is taken there."""
@@ -443,6 +480,7 @@ def test_a_session_end_that_must_migrate_the_schema_under_an_exclusive_lock_ends
         code, printed, seconds = hook(root, source, 'session-end', monkeypatch, capsys)
     finally:
         timer.cancel()
+        timer.join(GRANT)
         if holder.in_transaction:
             holder.execute('ROLLBACK')
         holder.close()
@@ -450,24 +488,37 @@ def test_a_session_end_that_must_migrate_the_schema_under_an_exclusive_lock_ends
     assert taken.is_set(), 'the hook never reached the backup'
     assert code != 0, printed
     assert printed['error']['code'] == 'E_BUSY', printed
-    assert seconds < HOOK_DEADLINE, seconds
+    assert seconds < SESSION_END_BOUND, seconds
     assert set(backups.glob('sessions-v2-*')) == before
 
 
 def test_a_session_end_whose_attempt_overran_its_budget_is_not_tried_past_the_deadline(tmp_path, monkeypatch, capsys):
-    """An attempt that runs past its own budget on work, not on a lock (a transcript that takes long to read), is not
-    started again when the time left is shorter than that attempt took: the hook still answers by its deadline."""
+    """A fake 3.5 s transcript read overruns its 1.5 s budget; shorter remaining time cannot start another try."""
+    import types
+
+    from kelmo import session_control
     from kelmo import sessions as module
+    from kelmo import session_transcripts
+
     root, source = prepared(tmp_path)
+    clock = [100.0]
+    fake_time = types.SimpleNamespace(monotonic=lambda: clock[0],
+                                      sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(session_control, 'time', fake_time)
+    monkeypatch.setattr(module, 'time', fake_time)
+    monkeypatch.setattr(session_transcripts, 'time', fake_time)
     original = module.parse
+    calls = []
 
     def slow_parse(*args, **kwargs):
-        time.sleep(3.5)
+        calls.append(True)
+        clock[0] += 3.5
         return original(*args, **kwargs)
 
     monkeypatch.setattr(module, 'parse', slow_parse)
-    code, printed, seconds = hook(root, source, 'session-end', monkeypatch, capsys)
+    code, printed, _seconds = hook(root, source, 'session-end', monkeypatch, capsys)
 
     assert code != 0, printed
     assert printed['error']['code'] in ('E_BUSY', 'E_CAPTURE_RETRY'), printed
-    assert seconds < HOOK_DEADLINE, seconds
+    assert calls == [True], calls
+    assert clock[0] == 103.5, clock[0]

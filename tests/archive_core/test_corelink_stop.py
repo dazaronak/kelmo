@@ -15,7 +15,20 @@ from archive_core_support import Peer
 from kelmo.core import wire
 from kelmo.core.context import Context
 from kelmo.core.corelink import CoreLink
-import time
+
+# These waits separate the code's 2 s stop bound from a write held until the test releases it. The assertions allow
+# 20 s for a stop that should finish by the bound; a still-held write then cannot decide the result.
+GRANT = 10.0
+HOLD = 60.0
+STOP_BOUND = 2.0
+SEPARATE = 20.0
+
+
+def _can_block(args, kwargs):
+    """Whether a `Lock.acquire` call with these arguments may wait."""
+    blocking = kwargs.get('blocking', args[0] if args else True)
+    timeout = kwargs.get('timeout', args[1] if len(args) > 1 else -1)
+    return bool(blocking) and timeout != 0
 
 
 def serve(link):
@@ -283,20 +296,40 @@ def test_a_second_unsent_call_does_not_fail_before_the_core_has_heard_of_the_sto
     """Two calls meet the closed channel at once: the second must not fail while the first is still telling the
     core of the stop, or the second's failure is counted as an ordinary one."""
     parent, child = socket.socketpair()
-    order, entered, release = [], threading.Event(), threading.Event()
+    order, entered, release, second_waiting = [], threading.Event(), threading.Event(), threading.Event()
     link = CoreLink.from_descriptor(child.detach(), handlers={}, lanes={'read': 1})
+
+    first_thread = None
+    second_thread = None
+    owner_stop_lock = link._owner_stop_lock
+
+    class ObservedLock:
+        def acquire(self, *args, **kwargs):
+            if threading.current_thread() is second_thread:
+                second_waiting.set()
+            return owner_stop_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            owner_stop_lock.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_):
+            self.release()
+
+    link._owner_stop_lock = ObservedLock()
 
     def begin_stop():
         entered.set()
-        release.wait(10)
+        release.wait(HOLD)
         order.append('stop')
 
     link.begin_stop = begin_stop
     parent.close()
-    first = threading.Thread(target=link.call, args=('archive.echo', {}, Context.local(uuid.uuid4().hex, 30)),
-                             daemon=True)
-    first.start()
-    assert entered.wait(5)
+    first_thread = threading.Thread(target=link.call,
+                                    args=('archive.echo', {}, Context.local(uuid.uuid4().hex, 30)), daemon=True)
 
     started = threading.Event()
 
@@ -305,14 +338,21 @@ def test_a_second_unsent_call_does_not_fail_before_the_core_has_heard_of_the_sto
         link.call('archive.echo', {}, Context.local(uuid.uuid4().hex, 30))
         order.append('second failed')
 
-    other = threading.Thread(target=second, daemon=True)
-    other.start()
-    assert started.wait(5)
-    other.join(0.5)
-    assert other.is_alive(), 'the second call returned while the first was still telling the core of the stop'
-    release.set()
-    other.join(10)
-    first.join(10)
+    second_thread = threading.Thread(target=second, daemon=True)
+    try:
+        first_thread.start()
+        assert entered.wait(GRANT)
+        second_thread.start()
+        assert started.wait(GRANT)
+        assert second_waiting.wait(GRANT), 'the second call never waited for the first stop request'
+        assert order == [], order
+    finally:
+        release.set()
+        if second_thread is not None:
+            second_thread.join(GRANT)
+        if first_thread is not None:
+            first_thread.join(GRANT)
+        parent.close()
     assert order == ['stop', 'second failed'], order
 
 
@@ -571,11 +611,14 @@ def test_a_call_whose_body_cannot_be_encoded_fails_as_a_stopped_call_once_the_li
         parent.close()
 
 
-def test_a_call_made_once_the_link_is_stopping_does_not_wait_for_an_earlier_write():
+def test_a_call_made_once_the_link_is_stopping_does_not_wait_for_an_earlier_write(monkeypatch):
     """An earlier call still holds the write lock (kelmod stopped reading) when the link stops: a new call fails at
-    once instead of queueing behind that write."""
+    once instead of queueing behind that write. Every stop bound outlasts GRANT, so a call that waited any of them
+    is seen."""
     import threading
-    import time
+    from kelmo.core import corelink
+    monkeypatch.setattr(corelink, 'CLOSE_WAIT_SECONDS', HOLD)
+    monkeypatch.setattr(corelink, 'STOP_WRITE_WAIT_SECONDS', HOLD)
     parent, child = socket.socketpair()
     link = CoreLink.from_descriptor(child.detach(), handlers={}, lanes={'read': 1})
     link.begin_stop = lambda: None
@@ -584,24 +627,29 @@ def test_a_call_made_once_the_link_is_stopping_does_not_wait_for_an_earlier_writ
     def writer():
         with link._write_lock:
             held.set()
-            release.wait(10)
+            release.wait(HOLD)
 
     thread = threading.Thread(target=writer, daemon=True)
-    thread.start()
-    assert held.wait(5)
-    link._stopping.set()
-    timer = threading.Timer(3.0, release.set)
-    timer.start()
+    returned, result = threading.Event(), {}
+
+    def call_while_stopping():
+        result['future'] = link.call('archive.echo', {}, Context.local(uuid.uuid4().hex, 30))
+        returned.set()
+
+    calling = threading.Thread(target=call_while_stopping, daemon=True)
     try:
-        started = time.monotonic()
-        future = link.call('archive.echo', {}, Context.local(uuid.uuid4().hex, 30))
-        took = time.monotonic() - started
-        assert took < 1.0, f'the call waited {took:.2f} s behind an earlier write on a stopping link'
-        assert future.exception().code == 'E_TRANSPORT'
+        thread.start()
+        assert held.wait(GRANT)
+        link._stopping.set()
+        calling.start()
+        assert returned.wait(GRANT), 'the call waited behind an earlier write on a stopping link'
+        assert result['future'].exception().code == 'E_TRANSPORT'
     finally:
         release.set()
-        timer.cancel()
-        thread.join(10)
+        if calling.ident is not None:
+            calling.join(GRANT)
+        if thread.ident is not None:
+            thread.join(GRANT)
         parent.close()
 
 
@@ -712,8 +760,29 @@ def test_the_channel_is_closed_only_after_a_write_in_progress_has_ended():
     and the write would land in the wrong file: the stop closes the channel only once the write has ended. The write
     here is a reply (an admin answer) that starts after the stop flag is up, while the stop waits for the owner."""
     parent, child = socket.socketpair()
-    events, writing, release = [], threading.Event(), threading.Event()
+    events, writing, release, waiting_to_close, closed = [], threading.Event(), threading.Event(), \
+        threading.Event(), threading.Event()
     link = CoreLink.from_descriptor(child.detach(), handlers={}, lanes={'read': 1})
+    write_lock = link._write_lock
+    stopper = None
+
+    class ObservedLock:
+        def acquire(self, *args, **kwargs):
+            if writing.is_set() and threading.current_thread() is stopper:
+                waiting_to_close.set()
+            return write_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            write_lock.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_):
+            self.release()
+
+    link._write_lock = ObservedLock()
 
     class Slow:
         def __init__(self, sock):
@@ -722,12 +791,13 @@ def test_the_channel_is_closed_only_after_a_write_in_progress_has_ended():
         def sendall(self, data):
             events.append('write')
             writing.set()
-            release.wait(10)
+            release.wait(HOLD)
             events.append('written')
             return self.sock.sendall(data)
 
         def close(self):
             events.append('close')
+            closed.set()
             self.sock.close()
 
         def __getattr__(self, name):
@@ -739,19 +809,20 @@ def test_the_channel_is_closed_only_after_a_write_in_progress_has_ended():
 
     def reply_while_the_owner_stops():
         caller.start()  # an admin reply begins after the stop flag is up, before the channel closes
-        assert writing.wait(5)
+        assert writing.wait(GRANT)
         owner_wait()
 
     link._wait_for_owner = reply_while_the_owner_stops
     stopper = threading.Thread(target=link._finish, daemon=True)
     try:
         stopper.start()
-        assert writing.wait(5)
-        stopper.join(0.5)
+        assert writing.wait(GRANT)
+        assert waiting_to_close.wait(GRANT), 'the stop never reached its close step'
         assert 'close' not in events, events
         release.set()
-        stopper.join(10)
-        caller.join(10)
+        assert closed.wait(GRANT), 'the channel did not close after the write ended'
+        stopper.join(GRANT)
+        caller.join(GRANT)
         assert events == ['write', 'written', 'close'], events
     finally:
         release.set()
@@ -759,12 +830,13 @@ def test_the_channel_is_closed_only_after_a_write_in_progress_has_ended():
 
 
 def test_a_write_stuck_past_the_close_bound_still_ends_before_the_channel_closes(monkeypatch):
-    """A write stuck longer than CLOSE_WAIT_SECONDS: the stop returns at its bound, shuts the channel down so the
-    write fails, and the descriptor is closed only once that write has let go."""
+    """A 2 s close bound ends the stop while a 60 s held write is still active; shutdown happens first, and the
+    descriptor closes only after the test releases the write."""
     from kelmo.core import corelink
-    monkeypatch.setattr(corelink, 'CLOSE_WAIT_SECONDS', 0.3)
+    monkeypatch.setattr(corelink, 'CLOSE_WAIT_SECONDS', STOP_BOUND)
     parent, child = socket.socketpair()
-    events, writing, release = [], threading.Event(), threading.Event()
+    events, writing, release, stopped, closed = [], threading.Event(), threading.Event(), threading.Event(), \
+        threading.Event()
     link = CoreLink.from_descriptor(child.detach(), handlers={}, lanes={'read': 1})
 
     class Stuck:
@@ -774,7 +846,7 @@ def test_a_write_stuck_past_the_close_bound_still_ends_before_the_channel_closes
         def sendall(self, data):
             events.append('write')
             writing.set()
-            release.wait(10)
+            release.wait(HOLD)
             events.append('written')
 
         def shutdown(self, how):
@@ -782,6 +854,7 @@ def test_a_write_stuck_past_the_close_bound_still_ends_before_the_channel_closes
 
         def close(self):
             events.append('close')
+            closed.set()
             self.sock.close()
 
         def __getattr__(self, name):
@@ -793,25 +866,24 @@ def test_a_write_stuck_past_the_close_bound_still_ends_before_the_channel_closes
 
     def reply_while_the_owner_stops():
         caller.start()
-        assert writing.wait(5)
+        assert writing.wait(GRANT)
         owner_wait()
 
     link._wait_for_owner = reply_while_the_owner_stops
-    stopper = threading.Thread(target=link._finish, daemon=True)
+
+    def finish():
+        link._finish()
+        stopped.set()
+
+    stopper = threading.Thread(target=finish, daemon=True)
     try:
-        started = time.monotonic()
         stopper.start()
-        stopper.join(3)
-        took = time.monotonic() - started
-        assert not stopper.is_alive(), 'the stop waited past its bound for a stuck write'
-        assert took < 1.5, f'the stop took {took:.2f} s with a 0.3 s close bound'
+        assert stopped.wait(SEPARATE), 'the stop waited for a write held past its close bound'
         assert 'close' not in events, f'the channel was closed under a write still in progress: {events}'
         assert f'shutdown-{socket.SHUT_RDWR}' in events, f'the stuck write was not cut short: {events}'
         release.set()
-        caller.join(10)
-        stop = time.monotonic() + 5
-        while 'close' not in events and time.monotonic() < stop:
-            time.sleep(0.02)
+        assert closed.wait(GRANT), 'the channel did not close after the stuck write ended'
+        caller.join(GRANT)
         assert events.index('written') < events.index('close'), events
     finally:
         release.set()
@@ -819,15 +891,36 @@ def test_a_write_stuck_past_the_close_bound_still_ends_before_the_channel_closes
 
 
 def test_an_admin_stop_waits_for_one_stuck_write_only_once(monkeypatch):
-    """`admin.stop` runs `_drain`, then the reader's `_finish`; each waits for the write lock before it sets the flag,
-    and `_finish` waits again before it closes. One write stuck through all of them (kelmod not reading) is waited
-    for once, at most CLOSE_WAIT_SECONDS, not once per step."""
+    """`admin.stop` waits 2 s for one stuck write, then the later stop steps take the lock nonblocking. The write
+    stays held for 60 s, so scheduling never decides whether the stop waited once or several times."""
     from kelmo.core import corelink
-    monkeypatch.setattr(corelink, 'CLOSE_WAIT_SECONDS', 1.0)
-    monkeypatch.setattr(corelink, 'STOP_WRITE_WAIT_SECONDS', 1.0)
+    monkeypatch.setattr(corelink, 'CLOSE_WAIT_SECONDS', STOP_BOUND)
+    monkeypatch.setattr(corelink, 'STOP_WRITE_WAIT_SECONDS', STOP_BOUND)
     parent, child = socket.socketpair()
-    events, writing, release = [], threading.Event(), threading.Event()
+    events, writing, release, stopped, closed = [], threading.Event(), threading.Event(), threading.Event(), \
+        threading.Event()
     link = CoreLink.from_descriptor(child.detach(), handlers={}, lanes={'read': 1})
+    write_lock = link._write_lock
+    acquisitions = []
+    stopper = None
+
+    class ObservedLock:
+        def acquire(self, *args, **kwargs):
+            if threading.current_thread() is stopper:
+                acquisitions.append((args, kwargs))
+            return write_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            write_lock.release()
+
+        def __enter__(self):
+            self.acquire()
+            return self
+
+        def __exit__(self, *_):
+            self.release()
+
+    link._write_lock = ObservedLock()
 
     class Stuck:
         def __init__(self, sock):
@@ -836,7 +929,7 @@ def test_an_admin_stop_waits_for_one_stuck_write_only_once(monkeypatch):
         def sendall(self, data):
             events.append('write')
             writing.set()
-            release.wait(15)
+            release.wait(HOLD)
             events.append('written')
 
         def shutdown(self, how):
@@ -844,6 +937,7 @@ def test_an_admin_stop_waits_for_one_stuck_write_only_once(monkeypatch):
 
         def close(self):
             events.append('close')
+            closed.set()
             self.sock.close()
 
         def __getattr__(self, name):
@@ -855,24 +949,21 @@ def test_an_admin_stop_waits_for_one_stuck_write_only_once(monkeypatch):
     def stop_as_admin_stop_does():
         link._drain()
         link._finish()
+        stopped.set()
 
     stopper = threading.Thread(target=stop_as_admin_stop_does, daemon=True)
     try:
         caller.start()
-        assert writing.wait(5)
-        started = time.monotonic()
+        assert writing.wait(GRANT)
+        acquisitions.clear()
         stopper.start()
-        stopper.join(6)
-        took = time.monotonic() - started
-        assert not stopper.is_alive(), 'the stop did not return while one write stayed stuck'
-        assert took < 1.8, f'the stop waited {took:.2f} s for one stuck write with a 1.0 s bound'
+        assert stopped.wait(SEPARATE), 'the stop waited for the same stuck write more than once'
+        assert len([call for call in acquisitions if _can_block(*call)]) == 1, acquisitions
         assert 'close' not in events, f'the channel was closed under a write still in progress: {events}'
         assert f'shutdown-{socket.SHUT_RDWR}' in events, f'the stuck write was not cut short: {events}'
         release.set()
-        caller.join(10)
-        stop = time.monotonic() + 5
-        while 'close' not in events and time.monotonic() < stop:
-            time.sleep(0.02)
+        assert closed.wait(GRANT), 'the channel did not close after the stuck write ended'
+        caller.join(GRANT)
         assert events.index('written') < events.index('close'), events
     finally:
         release.set()
@@ -897,23 +988,31 @@ def test_the_stop_flag_waits_for_a_write_already_past_its_check():
 
         def sendall(self, data):
             entered.set()
-            go.wait(10)
+            go.wait(HOLD)
             return self._sock.sendall(data)
 
     link.sock = SlowSocket(link.sock)
     calling = threading.Thread(target=lambda: link.call('archive.echo', {}, Context.local(uuid.uuid4().hex, 30)),
                                daemon=True)
+    waiting_for_write = threading.Event()
+    take_write_lock = link._take_write_lock_for_stop
+
+    def observe_stop_wait(seconds):
+        waiting_for_write.set()
+        return take_write_lock(seconds)
+
+    link._take_write_lock_for_stop = observe_stop_wait
     finishing = threading.Thread(target=link._finish, daemon=True)
     try:
         calling.start()
-        assert entered.wait(5), 'the call never reached its write'
+        assert entered.wait(GRANT), 'the call never reached its write'
         finishing.start()
-        time.sleep(0.2)
+        assert waiting_for_write.wait(GRANT), 'the stop never waited for the call already writing'
         assert not link._stopping.is_set(), 'the stop was set while a call that passed its check was still writing'
     finally:
         go.set()
-        calling.join(10)
-        finishing.join(10)
+        calling.join(GRANT)
+        finishing.join(GRANT)
         parent.close()
     assert link._stopping.is_set()
 
