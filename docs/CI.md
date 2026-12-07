@@ -39,6 +39,12 @@ download. Actions are pinned to commits. `ci.yml` itself publishes nothing and c
 provider, model or real user profile; `release.yml` runs it on a tag and publishes the exact wheels and source
 distribution it tested (see [releasing](RELEASING.md)).
 
+GitHub sometimes cannot hand out a hosted macOS arm64 runner. The job then waits about 15 minutes and ends
+cancelled with no runner and no steps, and a release stops before PyPI although no code ran.
+`rerun-runner-capacity.yml` runs whenever a CI or Release run ends in failure. If every failed or cancelled job
+in that attempt never got a runner, it reruns the failed jobs, at most three times per run. A job that ran and
+failed is never rerun there.
+
 Every matrix uses `fail-fast: false`. Clean-machine bootstrap, native launchd/systemd lifecycle, real Claude/Codex acceptance, and broader OS/CPU support remain separate from these component and packaging checks.
 
 ## Standalone measurement gate
