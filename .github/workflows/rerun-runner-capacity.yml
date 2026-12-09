@@ -49,13 +49,11 @@ jobs:
             jobs="$(api "/attempts/$attempt/jobs?per_page=100" | jq -s '[.[].jobs[]]')" || { sleep 20; continue; }
             if [ "$status" != completed ]; then
               # A macOS job that is given a machine starts within seconds. One still queued after the wait has none,
-              # and GitHub would only cancel it itself at 15 minutes. In a rerun every job carries the time the
-              # attempt began, so a job that waited for another one is timed from the last job that finished.
+              # and GitHub would only cancel it itself at 15 minutes.
               stuck="$(printf '%s' "$jobs" | jq -r --argjson wait "$WAIT_SECONDS" '
-                ([.[] | (.completed_at // empty) | fromdateiso8601] | max // 0) as $last
-                | .[] | select(.status == "queued" and ((.runner_name // "") == "")
-                               and any(.labels[]?; startswith("macos"))
-                               and (now - ([(.created_at | fromdateiso8601), $last] | max)) > $wait) | .name')"
+                .[] | select(.status == "queued" and ((.runner_name // "") == "")
+                             and any(.labels[]?; startswith("macos"))
+                             and (now - (.created_at | fromdateiso8601)) > $wait) | .name')"
               # A cancel cuts every job of the run, so it waits while another job is doing work. If that job
               # outlasts the 15 minutes, GitHub cancels the stuck one itself and only that one is rerun.
               busy="$(printf '%s' "$jobs" | jq -r '.[] | select(.status == "in_progress") | .name')"
