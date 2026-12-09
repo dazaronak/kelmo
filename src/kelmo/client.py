@@ -2362,6 +2362,31 @@ class ClientService:
         return self.client.write_through('remove', args,
                                          _caller_key(idempotency_key, self.client) or uuid.uuid4().hex)
 
+    def move_pages(self, sources, project, *, apply=False, plan_sha256=None, idempotency_key=None):
+        args = {'sources': list(sources), 'project': project}
+        if not apply and plan_sha256 is None:
+            return self.client.call('move_preview', args)
+        if not apply or plan_sha256 is None:
+            raise KelmoError('E_INPUT', 'Apply a move with both --apply and --plan-sha256 PLAN_SHA256, the '
+                                       'value its preview printed; without them the command only previews.')
+        # Sent now or not at all, as a removal is; the server recognises a plan it already published.
+        return self.client.write_through('move', dict(args, plan_sha256=plan_sha256),
+                                         _caller_key(idempotency_key, self.client) or uuid.uuid4().hex)
+
+    def merge_pages(self, sources, into, *, merge_file=None, apply=False, plan_sha256=None,
+                    accept_text_loss=False, accept_dangling_links=False, idempotency_key=None):
+        args = {'sources': list(sources), 'into': into, 'merge_file': merge_file,
+                'accept_text_loss': accept_text_loss, 'accept_dangling_links': accept_dangling_links}
+        if not apply and plan_sha256 is None:
+            return self.client.call('merge_preview', args)
+        if not apply or plan_sha256 is None or merge_file is None:
+            raise KelmoError('E_INPUT', 'Apply a merge with --file, --apply and --plan-sha256 PLAN_SHA256, the '
+                                       'value its preview of that file printed.')
+        args['plan_sha256'] = plan_sha256
+        # Sent now or not at all, as a removal is: the server finishes a merge it already began.
+        return self.client.write_through('merge', args,
+                                         _caller_key(idempotency_key, self.client) or uuid.uuid4().hex)
+
     def page_index(self, projects=None):
         return self.client.call('pages', {'projects': projects})
 
@@ -2652,6 +2677,16 @@ def dispatch(root, args, read_source, client=None):
                                         accept_dangling_links=args.accept_dangling_links,
                                         accept_text_loss=args.accept_text_loss,
                                         idempotency_key=args.idempotency_key)
+        if command == 'move':
+            return service.move_pages(args.sources, args.to_project, apply=args.apply,
+                                      plan_sha256=args.plan_sha256, idempotency_key=args.idempotency_key)
+        if command == 'merge':
+            from .creation import merge_file
+            return service.merge_pages(args.sources, args.into, merge_file=merge_file(args, read_source),
+                                       apply=args.apply, plan_sha256=args.plan_sha256,
+                                       accept_text_loss=args.accept_text_loss,
+                                       accept_dangling_links=args.accept_dangling_links,
+                                       idempotency_key=args.idempotency_key)
         if command == 'pages':
             return service.page_index(args.projects)
         if command == 'page':

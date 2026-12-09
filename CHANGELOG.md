@@ -24,6 +24,31 @@ entry here.
 - From a shared client any enrolled client may preview. A client with requester authority applies a plan
   that accepts no loss; a plan that accepts a loss is applied on the server host. A removal is sent at
   once or refused and never waits in the client outbox. Details are in `docs/NOTE-CONTRACT.md`.
+- `kelmo move PAGE... --to-project PROJECT` moves registered pages into another project in one
+  publication. Before, a page changed project only when its whole project was renamed. The page keeps its
+  page ID, facts, narratives, hand-written text and file name. Its old path redirects to it, so a note
+  that names the old path with `--target`, `kelmo page` and a worktree bound to the page still reach it,
+  as they do after a merge. The command
+  previews by default and applies with `--apply --plan-sha256 PLAN_SHA256`, like `kelmo remove`. A move
+  loses nothing, so a client with requester authority applies any plan.
+- A move refuses a destination project without a project map, a project map, a person page, a feature
+  page, a page tied to an accepted action or a repository, a page that holds a protected rule, a page
+  whose child pages stay behind and a destination path that is already taken.
+- `kelmo merge PAGE... --into PAGE` merges pages of one project into one page. The session that runs the
+  command writes the merged facts; the editor is not called. Without `--file` the command lists every
+  fact of the pages. With `--file MERGE_FILE` it checks a JSON merge file and prints a `plan_sha256`, and
+  `--apply --plan-sha256 PLAN_SHA256` publishes. The file names each fact that stays with its text
+  (`facts`), each fact folded into another (`merged`), and an `attestation` with the model and its
+  statement that it read every fact.
+- Every fact of a page that leaves must be named exactly once. A kept fact moves to the kept page with
+  the text of the file. A folded fact moves there and is retired, so no fact is deleted. Open work folds
+  only into open work. The merge file is archived as a note that the changed facts cite. The pages that
+  leave are removed and their paths redirect to the kept page.
+- A merge takes 1 to 20 pages of one project. Two losses are accepted only by name, as in `kelmo remove`:
+  `--accept-text-loss` for the hand-written text of a page that leaves and `--accept-dangling-links` for
+  links from hand-written text of other files. A plan that accepts a loss is applied on the server host;
+  a client with requester authority applies a plan that accepts none. An apply sent again finishes a
+  merge that stopped half way.
 - `kelmo server enroll --replace` changes an enrolled client. Before, a second `server enroll` for the
   same client was refused, and its repositories or requester authority could change only by editing the
   server profile by hand. With `--replace` the enrollment becomes exactly the machine tag, repositories
@@ -39,6 +64,8 @@ entry here.
   check kept the old path as a valid link target and could report a short link in a fact as broken while
   such a page was in the publication, and the hub size check and the HOT views read the old file from
   disk.
+- A project rename keeps the line endings of the pages it moves. Before, a page with CRLF line endings
+  came out of a rename with LF.
 
 ## [0.3.3] - 2026-12-04
 

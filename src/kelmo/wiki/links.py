@@ -132,6 +132,19 @@ def _names(target, registry):
     return {slugify(name) for name in names} | {name.casefold() for name in names}
 
 
+def _spells(name, spellings):
+    key = name[:-3] if name.endswith('.md') else name
+    keys = {key.casefold(), slugify(key), slugify(key.rsplit('/', 1)[-1])}
+    return any(keys & spelled for spelled in spellings)
+
+
+def spelled_links(text, targets, registry=None):
+    """The wikilinks of `text` that spell one of `targets`: its path, last segment, page ID or an alias."""
+    spellings = [_names(target, registry) for target in targets]
+    return [name for name in (match.group(1).strip() for match in WIKILINK.finditer(text))
+            if _spells(name, spellings)]
+
+
 def inbound(wiki_root, targets, registry=None):
     """Links to any of `targets` from other wiki files, split by who owns the linking text.
 
@@ -169,9 +182,7 @@ def inbound(wiki_root, targets, registry=None):
                     try:
                         resolved[name] = bool(targets.intersection(index.resolve(name, source)))
                     except ValueError:
-                        key = name[:-3] if name.endswith('.md') else name
-                        keys = {key.casefold(), slugify(key), slugify(key.rsplit('/', 1)[-1])}
-                        resolved[name] = any(keys & spelled for spelled in spellings.values())
+                        resolved[name] = _spells(name, spellings.values())
                 if resolved[name]:
                     (managed if kb else hand_written).append((source, number, name))
             if kb:

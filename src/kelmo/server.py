@@ -1518,6 +1518,16 @@ OPERATIONS = {
                                'accept_text_loss': ((bool,), False)}),
     'remove': (True, {'targets': ((list,), True), 'plan_sha256': ((str,), True),
                       'accept_dangling_links': ((bool,), False), 'accept_text_loss': ((bool,), False)}),
+    # `kelmo move`: any enrolled client reads the plan; a requester-enrolled client applies it.
+    'move_preview': (False, {'sources': ((list,), True), 'project': ((str,), True)}),
+    'move': (True, {'sources': ((list,), True), 'project': ((str,), True), 'plan_sha256': ((str,), True)}),
+    # `kelmo merge`: any enrolled client reads the plan; a requester-enrolled client applies one without loss.
+    'merge_preview': (False, {'sources': ((list,), True), 'into': ((str,), True),
+                              'merge_file': ((dict, type(None)), False), 'accept_text_loss': ((bool,), False),
+                              'accept_dangling_links': ((bool,), False)}),
+    'merge': (True, {'sources': ((list,), True), 'into': ((str,), True), 'merge_file': ((dict,), True),
+                     'plan_sha256': ((str,), True), 'accept_text_loss': ((bool,), False),
+                     'accept_dangling_links': ((bool,), False)}),
     # `queue retry`: requeue a failed operation this client captured, as the local repair does.
     'retry': (True, {'operation_id': ((str,), True)}),
 }
@@ -1948,6 +1958,16 @@ class ClientSession:
         return self.service.remove_pages(targets, accept_dangling_links=accept_dangling_links,
                                          accept_text_loss=accept_text_loss)
 
+    def read_move_preview(self, sources, project):
+        self.profile.contexts.require_origin(self.origin)
+        return self.service.move_pages(sources, project)
+
+    def read_merge_preview(self, sources, into, merge_file=None, accept_text_loss=False,
+                           accept_dangling_links=False):
+        self.profile.contexts.require_origin(self.origin)
+        return self.service.merge_pages(sources, into, merge_file=merge_file, accept_text_loss=accept_text_loss,
+                                        accept_dangling_links=accept_dangling_links)
+
     def write_compat(self, key, tool, arguments):
         from .mcp import compat
         return compat(self.service, tool, arguments, idempotency_key=self._scoped(key))
@@ -2025,6 +2045,19 @@ class ClientSession:
         return self.service.remove_pages(targets, apply=True, plan_sha256=plan_sha256, remote=True,
                                          accept_dangling_links=accept_dangling_links,
                                          accept_text_loss=accept_text_loss)
+
+    def write_move(self, key, sources, project, plan_sha256):
+        # A plan this vault already published answers as applied, so a resend under any key is safe.
+        self.profile.contexts.require_origin(self.origin, requester=True)
+        return self.service.move_pages(sources, project, apply=True, plan_sha256=plan_sha256)
+
+    def write_merge(self, key, sources, into, merge_file, plan_sha256, accept_text_loss=False,
+                    accept_dangling_links=False):
+        # Every step of a merge is idempotent by its plan hash, so a resend under any key is safe.
+        self.profile.contexts.require_origin(self.origin, requester=True)
+        return self.service.merge_pages(sources, into, merge_file=merge_file, apply=True, plan_sha256=plan_sha256,
+                                        accept_text_loss=accept_text_loss,
+                                        accept_dangling_links=accept_dangling_links, remote=True)
 
     def write_forget(self, key, memory_id, reason=None):
         return self.service._forget(memory_id, self.origin, reason=reason, idempotency_key=self._scoped(key))

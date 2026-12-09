@@ -608,12 +608,15 @@ def page_facts(registry, target):
     Discovery is bounded, this is not: a caller that selected a page gets its complete current facts, which is
     what makes a fact omitted from the index different from a fact the store does not hold. A page with no
     entry is still answered, because a page outside a project may hold facts and no entry, and the caller
-    asked about this page.
+    asked about this page. A path that redirects (its page was moved, merged or renamed) is answered with
+    the page it leads to, under that page's current `target`; the path of a removed page is not followed.
     """
-    from .engine import valid_wiki_target
+    from .engine import removed_paths, valid_wiki_target
     if not valid_wiki_target(target):
         raise _invalid(target, 'the page target is not a relative Markdown page',
                        'name the page as projects/<project>/<page>.md or <page>.md under the wiki')
+    moved = None if target in removed_paths(registry) else registry.get('redirects', {}).get(target)
+    target = next((name for name, entry in registry['pages'].items() if entry['page_id'] == moved), target)
     entry = registry['pages'].get(target)
     facts = [{'fact_key': fact['fact_key'], 'text': fact['text'], 'status': fact['status'],
               'id': fact['id'], 'revision': fact['revision'], 'role': fact.get('role'),

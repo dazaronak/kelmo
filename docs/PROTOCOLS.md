@@ -105,6 +105,10 @@ Replay class: `read` is sent again once after a core restart, `keyed` once under
 | `state.hook` | hook | write | never | `action`, `payload`, `context` |
 | `state.job_run` | admin | write | never | `job`, `options`? |
 | `state.list` | read | read | read | `limit`?, `offset`? |
+| `state.merge` | write | write | keyed | `accept_dangling_links`?, `accept_text_loss`?, `into`, `merge_file`, `plan_sha256`, `sources` |
+| `state.merge_preview` | read | read | read | `accept_dangling_links`?, `accept_text_loss`?, `into`, `merge_file`?, `sources` |
+| `state.move` | write | write | keyed | `plan_sha256`, `project`, `sources` |
+| `state.move_preview` | read | read | read | `project`, `sources` |
 | `state.page` | read | read | read | `target` |
 | `state.pages` | read | read | read | `projects`? |
 | `state.process` | write | write | keyed | `capture_key` |
