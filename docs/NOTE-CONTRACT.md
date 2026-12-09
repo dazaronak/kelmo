@@ -152,9 +152,11 @@ text of other files keeps to the old path; the command does not rewrite them.
 
 A move refuses a project that has no project map, a project map, a person
 page, a page that holds a protected rule, and a page with a child page that the
-command does not move too. It refuses a feature page, the subject of an
-accepted action, a page that links to either, and a page enrolled with a
-repository: those are bound by enrollment, which the command does not change.
+command does not move too. It refuses a subject of the controller enrollment
+(an action, accepted or not, or a feature whose pages are enrolled), a page
+that links to one, and a page enrolled with a repository: those are bound by
+enrollment, which the command does not change. Any other feature page moves
+like any page: its page ID stays, so links and bindings by that ID reach it.
 It refuses a destination path that is registered, was removed, or redirects to
 another page. A page selected for HOT in `kelmo.toml` and a page that a waiting
 note selected are refused as in a removal.
@@ -197,8 +199,8 @@ page.
 A merge takes 1 to 20 pages of the project of the kept page; a page of another
 project is moved there first. It refuses a project map or a person page on
 either side, a protected rule among the facts, and a page that leaves while it
-holds a narrative, has child pages, is the subject of an accepted action, is
-linked from a person page, indexes a fact of another page or is selected for
+holds a narrative, has child pages, is a subject of the controller enrollment
+or links to one, is enrolled with a repository, is linked from a person page, indexes a fact of another page or is selected for
 HOT in `kelmo.toml`. It also refuses while a waiting note selects any page of
 the merge, the kept page included. Open work stays only on a work page. A fact
 that links to a page that leaves is refused, in the merge file and on any other

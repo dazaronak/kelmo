@@ -6,6 +6,15 @@ entry here.
 
 ## [Unreleased]
 
+### Changed
+
+- `kelmo move` and `kelmo merge` take feature pages and pages that link to one. Before, both refused
+  them, so no work page could change project or join another page. A moved feature page keeps its page
+  ID, and a merged one redirects to the kept page, so links and worktrees bound by ID still reach it.
+  Still refused: a subject of the controller enrollment (an action, accepted or not, or a feature whose
+  pages are enrolled), a page that links to one, and a page enrolled with a repository. A merge now
+  refuses a page with a repository too, as a move did.
+
 ## [0.3.4] - 2026-12-09
 
 ### Added

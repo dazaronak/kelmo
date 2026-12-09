@@ -223,6 +223,13 @@ class ContextBindings:
                    == (operation, repository_id, work_revision, remote_ref)]
         return matches[0] if len(matches) == 1 else None
 
+    def subjects(self) -> dict[str, str]:
+        """Every enrolled subject with its kind: each action's subject, accepted or not, and each feature
+        whose pages are enrolled."""
+        subjects = {action.subject_id: action.subject_kind for action in self.actions.values()}
+        subjects.update({feature: 'feature' for feature in self.feature_pages})
+        return subjects
+
     def pages_for(self, action: ActionBinding) -> tuple[str, ...]:
         if action.subject_kind != 'feature':
             return ()

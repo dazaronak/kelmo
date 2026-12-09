@@ -1921,20 +1921,19 @@ def _preserve_v3(previous, result, vault, action_operation, semantic_operation=N
     if sum(value is not None for value in (action_operation, semantic_operation, registration, project_map,
                                            page_ops)) > 1:
         raise OwnershipConflict('One publication carries one prepared journal intent')
-    if page_ops is not None and 'move' in page_ops:
-        # A page that shows a feature or an action, or holds a rule, is refused by the transform itself,
-        # so the guard runs with no exception.
-        if result != apply_page_moves(previous, **page_ops['move'])[0]:
-            raise OwnershipConflict('Move publication differs from its exact page transform')
-        return ownership_guard(previous, result)
-    if page_ops is not None and 'merge' in page_ops:
-        # The page part of a merge: sources whose facts already moved leave into the kept page by the exact
-        # transform, and the guard runs with no exception, so a page that shows a feature changes only
-        # when its enrollment says so.
-        merge = page_ops['merge']
-        if result != apply_page_merges(previous, merge['sources'], merge['into']):
+    if page_ops is not None and ('move' in page_ops or 'merge' in page_ops):
+        # A move re-keys pages; the page part of a merge folds sources whose facts already moved into the
+        # kept page. The pages that show an unenrolled feature follow from the exact transform; accepted
+        # and enrolled subjects (`enrolled`, the controller enrollment the plan was checked against) keep
+        # the strict check, so a stale plan cannot change them.
+        enrolled = page_ops.get('enrolled') or {}
+        if 'move' in page_ops:
+            if result != apply_page_moves(previous, **page_ops['move'])[0]:
+                raise OwnershipConflict('Move publication differs from its exact page transform')
+        elif result != apply_page_merges(previous, page_ops['merge']['sources'], page_ops['merge']['into']):
             raise OwnershipConflict('Merge publication differs from its exact page transform')
-        return ownership_guard(previous, result)
+        return ownership_guard(previous, result, enrollment=_feature_enrollment(previous, result, enrolled),
+                               subjects=enrolled)
     if page_ops is not None:
         # An unregistered file belongs to no registry record; an empty registered page leaves by the exact
         # transform. Neither removes a fact or a narrative, so the guard's rules hold unchanged. The pages
@@ -2837,7 +2836,7 @@ MERGE_TRAILER = 'Kelmo-Merge-Plan: '
 OPEN_STATUSES = ('backlog', 'in-progress')
 
 
-def _merge_sources(registry, sources, into):
+def _merge_sources(registry, sources, into, enrolled=()):
     """Refusals of a merge's pages, as (target, message), before any fact is read."""
     entries, refused = registry['pages'], []
     people = person_targets(registry)
@@ -2846,9 +2845,6 @@ def _merge_sources(registry, sources, into):
         refused.append((into, 'Page ' + str(into)[:120] + ' is not registered; merge into a registered page.'))
     elif home['layout'] == 'project-map' or into in people or home.get('category') == 'you':
         refused.append((into, 'Page ' + into + ' is a project map or a person page; merge into an ordinary page.'))
-    elif home['layout'] == 'feature':
-        refused.append((into, 'Page ' + into + ' is a feature page, bound by enrollment; merge into an ordinary '
-                              'page.'))
     for source in sources:
         entry = entries.get(source)
         if entry is None:
@@ -2860,10 +2856,10 @@ def _merge_sources(registry, sources, into):
                                     + into + ' first.'))
         elif entry['layout'] == 'project-map' or source in people:
             refused.append((source, 'Page ' + source + ' is a project map or a person page and stays.'))
-        elif _shows_subject(registry, entry):
+        elif entry['repositories'] or _shows_subject(registry, entry, enrolled):
             # Its links would pass to the kept page and change which pages show the subject.
-            refused.append((source, 'Page ' + source + ' shows a feature or an action by enrollment; update that '
-                                    'enrollment or drop the link first.'))
+            refused.append((source, 'Page ' + source + ' shows an action, an enrolled feature or a repository '
+                                    'by enrollment; update that enrollment or drop the link first.'))
     return refused
 
 
@@ -3002,7 +2998,7 @@ def apply_page_merges(registry, sources, into):
 
 
 def merge_plan(vault, sources, into, *, merge_file=None, waiting=(), accept_text_loss=False,
-               accept_dangling_links=False):
+               accept_dangling_links=False, enrolled=None):
     """What one merge would publish, with every refusal that stops it; nothing is written.
 
     Without `merge_file` the plan lists every fact the merge must account for, so the session can
@@ -3015,7 +3011,7 @@ def merge_plan(vault, sources, into, *, merge_file=None, waiting=(), accept_text
     registry = load_registry(vault)
     sources = list(dict.fromkeys(sources))
     refused = [{'target': target, 'code': 'E_INPUT', 'message': message}
-               for target, message in _merge_sources(registry, sources, into)]
+               for target, message in _merge_sources(registry, sources, into, enrolled or {})]
     for operation, selected in sorted(waiting):
         for target in sorted(set(selected).intersection([*sources, into])):
             refused.append({'target': target, 'code': 'E_CONFLICT', 'message': 'A waiting note selects page '
@@ -3078,11 +3074,12 @@ def merge_plan(vault, sources, into, *, merge_file=None, waiting=(), accept_text
     return plan
 
 
-def merge_pages(vault, sources, into, plan_sha256, *, accept_text_loss=False):
+def merge_pages(vault, sources, into, plan_sha256, *, accept_text_loss=False, enrolled=None):
     """Publish the page part of a merge whose facts already moved; returns the knowledge commit.
 
     The caller holds the coordinator lock. The sources hold no fact now, so they leave by
     `apply_page_merges` in one publication that removes their files and carries the plan trailer.
+    `enrolled` is the controller enrollment the plan was checked against.
     """
     vault = Path(vault).resolve()
 
@@ -3097,7 +3094,8 @@ def merge_pages(vault, sources, into, plan_sha256, *, accept_text_loss=False):
         title = ('chore(knowledge): Merge ' + ', '.join(sources) + ' into ' + into + '\n\n'
                  + MERGE_TRAILER + plan_sha256)
         _commit_registry(vault, result, title, config.wiki, _wiki_locked=locked,
-                         _page_ops={'merge': {'sources': list(sources), 'into': into}},
+                         _page_ops={'merge': {'sources': list(sources), 'into': into},
+                                    'enrolled': dict(enrolled or {})},
                          _force=True)
         return git(config.knowledge_git_root, 'rev-parse', 'HEAD').strip()
     return _with_publication_lock(vault, publish)
@@ -3106,20 +3104,32 @@ def merge_pages(vault, sources, into, plan_sha256, *, accept_text_loss=False):
 MOVE_TRAILER = 'Kelmo-Move-Plan: '
 
 
-def _shows_subject(registry, entry):
-    """True when the page is a feature page or an action subject, or links to one: the pages that show
-    such a subject are fixed by controller enrollment, which no page command changes."""
-    subjects = {page['page_id'] for page in registry['pages'].values() if page['layout'] == 'feature'}
-    subjects |= {action['subject_id'] for action in registry['actions'].values()}
+def _shows_subject(registry, entry, enrolled=()):
+    """True when the page is an enrolled subject or links to one: an accepted action's subject, or a
+    subject of the controller enrollment in `enrolled` (an action not yet accepted, a feature whose pages
+    are enrolled). The pages that show such a subject are fixed by that enrollment, which no page command
+    changes. Any other feature page moves and merges like any page."""
+    subjects = {action['subject_id'] for action in registry['actions'].values()} | set(enrolled)
     return entry['page_id'] in subjects or bool(subjects.intersection(entry['links']))
 
 
-def page_moves(registry, sources, project):
+def _feature_enrollment(previous, result, enrolled=()):
+    """The pages that show each feature page with no enrollment after an exact move or merge transform.
+
+    The transform re-keys a page or folds it into another and rewrites the links that named it, so the
+    guard accepts exactly the pages it produces. Accepted and enrolled subjects stay out: their pages are
+    checked strictly."""
+    held = {action['subject_id'] for action in previous['actions'].values()} | set(enrolled)
+    return {entry['page_id']: _shown(result, entry['page_id'], 'feature')
+            for entry in previous['pages'].values() if entry['layout'] == 'feature' and entry['page_id'] not in held}
+
+
+def page_moves(registry, sources, project, enrolled=()):
     """Where each page of a move goes, as ({source: destination}, refusals); nothing is changed.
 
     A page keeps its path below its project's directory. It moves with everything on it (facts,
     narratives, hand-written text), so only a tie Kelmo cannot carry stops it: an enrollment by path,
-    a page that shows a feature or an action, a rule fact, a child left behind, a taken destination.
+    a page that shows an action, a rule fact, a child left behind, a taken destination.
     """
     entries, moves, refused = registry['pages'], {}, []
     sources = list(dict.fromkeys(sources))
@@ -3146,9 +3156,9 @@ def page_moves(registry, sources, project):
         elif (dest in entries or dest in stones or dest in moves.values()
               or registry['redirects'].get(dest, entry['page_id']) != entry['page_id']):
             problems.append('cannot move to ' + dest + ': that path is registered, removed or redirected')
-        if entry['repositories'] or _shows_subject(registry, entry):
-            problems.append('shows a feature, an action or a repository by enrollment; update that enrollment or '
-                            'drop the link first')
+        if entry['repositories'] or _shows_subject(registry, entry, enrolled):
+            problems.append('shows an action, an enrolled feature or a repository by enrollment; update that '
+                            'enrollment or drop the link first')
         rules = sorted(key for key, fact in registry['facts'].items()
                        if fact['target'] == source and (fact['protected'] or fact['mandatory']))
         if rules:
@@ -3220,7 +3230,7 @@ def _move_title(moves, project, plan_sha256):
                       MOVE_TRAILER + plan_sha256])
 
 
-def move_plan(vault, sources, project, *, waiting=()):
+def move_plan(vault, sources, project, *, waiting=(), enrolled=None):
     """What one move would publish, with every refusal that stops it; nothing is written.
 
     `plan_sha256` covers each page's identity and revision, its destination and the revision of every
@@ -3230,7 +3240,8 @@ def move_plan(vault, sources, project, *, waiting=()):
     vault = Path(vault).resolve()
     config = Config.load(vault)
     registry = load_registry(vault)
-    moves, problems = page_moves(registry, sources, project)
+    enrolled = dict(enrolled or {})
+    moves, problems = page_moves(registry, sources, project, enrolled)
     refused = [{'target': target, 'code': 'E_INPUT', 'message': message} for target, message in problems]
     for operation, selected in sorted(waiting):
         for target in sorted(set(selected).intersection(moves)):
@@ -3258,16 +3269,18 @@ def move_plan(vault, sources, project, *, waiting=()):
         plan['links_to_old_paths'] = [list(row) for row in links.inbound(config.wiki, list(moves), registry)['hand_written']]
         require_clean_baseline(vault, result, previous=registry)
         _commit_registry(vault, result, _move_title(moves, project, plan['plan_sha256']), config.wiki,
-                         _page_ops={'move': {'sources': list(moves), 'project': project}}, _dry=True)
+                         _page_ops={'move': {'sources': list(moves), 'project': project}, 'enrolled': enrolled},
+                         _dry=True)
     except (KelmoError, ValueError, WikiProblem) as error:
         return dict(base, refused=[{'target': None, 'code': getattr(error, 'code', 'E_CONFLICT'),
                                     'message': str(error)}])
     return plan
 
 
-def move_pages(vault, plan):
+def move_pages(vault, plan, *, enrolled=None):
     """Publish a reviewed move plan; returns the knowledge commit. The caller holds the coordinator lock
-    and has just computed `plan` under it. One publication re-keys the registry and moves the files."""
+    and has just computed `plan` under it, with the same `enrolled` subjects. One publication re-keys the
+    registry and moves the files."""
     vault = Path(vault).resolve()
 
     def publish(locked):
@@ -3278,7 +3291,8 @@ def move_pages(vault, plan):
         require_clean_baseline(vault, result, previous=registry)
         _commit_registry(vault, result, _move_title(moves, plan['project'], plan['plan_sha256']), config.wiki,
                          _wiki_locked=locked,
-                         _page_ops={'move': {'sources': list(moves), 'project': plan['project']}})
+                         _page_ops={'move': {'sources': list(moves), 'project': plan['project']},
+                                    'enrolled': dict(enrolled or {})})
         return git(config.knowledge_git_root, 'rev-parse', 'HEAD').strip()
     return _with_publication_lock(vault, publish)
 

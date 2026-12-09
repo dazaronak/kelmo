@@ -91,13 +91,54 @@ def test_a_child_follows_to_the_new_project_map_and_the_old_parent_lets_go(world
     assert 'child pages outside this move' in engine.page_moves(registry, [OTHER], 'ops')[1][0][1]
 
 
+def test_a_feature_page_moves_with_its_id_and_the_pages_that_link_to_it(world):
+    from kelmo.projects import resolve_bound_work
+    before = world.registry()
+    feature_id = before['pages'][FEATURE]['page_id']
+    assert sorted(t for t, e in before['pages'].items() if feature_id in e['links']) == ['projects/app/app.md']
+
+    assert move(world, [FEATURE], 'ops')['applied'] is True
+    after = world.registry()
+    moved = 'projects/ops/feature.md'
+    assert FEATURE not in after['pages'] and after['pages'][moved]['page_id'] == feature_id
+    assert after['pages'][moved]['layout'] == 'feature' and after['redirects'][FEATURE] == feature_id
+    # The old project map lets the feature go and the destination map lists it.
+    assert sorted(t for t, e in after['pages'].items() if feature_id in e['links']) == ['projects/ops/ops.md']
+    assert resolve_bound_work(after, 'app', None, 'feature') == moved
+
+
+def test_a_move_refuses_a_page_that_shows_an_action(world):
+    from kelmo.wiki import engine
+    registry = world.registry()
+    registry['actions']['review'] = {'subject_id': registry['pages'][OTHER]['page_id'], 'subject_kind': 'feature'}
+    [(target, message)] = engine.page_moves(registry, [OTHER], 'ops')[1]
+    assert target == OTHER and 'shows an action' in message
+
+
+def test_a_feature_in_the_controller_enrollment_does_not_move(world):
+    import pytest as _pytest
+    from kelmo.wiki import engine
+    from kelmo.wiki.engine import BindingConflict
+    # Enrolled by the controller, with no accepted action yet: its enrolled pages are paths, so it stays.
+    world.service.context_bindings = world.contexts(features={})
+    [row] = world.service.move_pages([FEATURE], 'ops')['refused']
+    assert row['target'] == FEATURE and 'enrolled feature' in row['message']
+    # A stale plan cannot slip past the guard: an enrolled subject keeps its strict check.
+    registry = world.registry()
+    result = engine.apply_page_moves(registry, [FEATURE], 'ops')[0]
+    enrolled = {'app-feature': 'feature'}
+    with _pytest.raises(BindingConflict):
+        engine.ownership_guard(registry, result, enrollment=engine._feature_enrollment(registry, result, enrolled),
+                               subjects=enrolled)
+
+
 def test_a_move_refuses_what_it_cannot_carry(world):
     refused = world.service.move_pages([HUB, FEATURE, OPS, 'projects/app/missing.md'], 'app')['refused']
     messages = {}
     for row in refused:
         messages[row['target']] = messages.get(row['target'], '') + row['message']
     assert 'project map' in messages[HUB] and 'already in project app' in messages[FEATURE]
-    assert 'shows a feature' in messages[FEATURE] and 'protected rules' in messages[OPS]
+    assert 'shows' not in messages[FEATURE] and 'protected rules' in messages[OPS]
     assert 'not registered' in messages['projects/app/missing.md']
     [unknown] = world.service.move_pages([OTHER], 'nowhere')['refused']
     assert 'has no project map' in unknown['message']
