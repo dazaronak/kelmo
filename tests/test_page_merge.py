@@ -115,6 +115,9 @@ def test_a_feature_in_the_controller_enrollment_does_not_merge(world):
     world.service.context_bindings = world.contexts(features={})
     refused = world.service.merge_pages([FEATURE], NOTES)['refused']
     assert any(row['target'] == FEATURE and 'enrolled feature' in row['message'] for row in refused)
+    # Nor does a page merge into it: the preview refuses before any fact moves.
+    refused = world.service.merge_pages([OTHER], FEATURE)['refused']
+    assert any(row['target'] == FEATURE and 'enrolled feature' in row['message'] for row in refused)
 
 
 def test_a_page_merges_into_a_feature_page(world):

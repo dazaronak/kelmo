@@ -2845,6 +2845,10 @@ def _merge_sources(registry, sources, into, enrolled=()):
         refused.append((into, 'Page ' + str(into)[:120] + ' is not registered; merge into a registered page.'))
     elif home['layout'] == 'project-map' or into in people or home.get('category') == 'you':
         refused.append((into, 'Page ' + into + ' is a project map or a person page; merge into an ordinary page.'))
+    elif home['page_id'] in _held_subjects(registry, enrolled):
+        # The sources' links to it would leave with them, and the pages that show it are fixed by enrollment.
+        refused.append((into, 'Page ' + into + ' is an action subject or an enrolled feature; merge into a '
+                              'page no enrollment binds.'))
     for source in sources:
         entry = entries.get(source)
         if entry is None:
@@ -3104,22 +3108,26 @@ def merge_pages(vault, sources, into, plan_sha256, *, accept_text_loss=False, en
 MOVE_TRAILER = 'Kelmo-Move-Plan: '
 
 
-def _shows_subject(registry, entry, enrolled=()):
-    """True when the page is an enrolled subject or links to one: an accepted action's subject, or a
+def _held_subjects(registry, enrolled=()):
+    """Subjects whose showing pages are fixed by enrollment: each accepted action's subject and each
     subject of the controller enrollment in `enrolled` (an action not yet accepted, a feature whose pages
-    are enrolled). The pages that show such a subject are fixed by that enrollment, which no page command
-    changes. Any other feature page moves and merges like any page."""
-    subjects = {action['subject_id'] for action in registry['actions'].values()} | set(enrolled)
-    return entry['page_id'] in subjects or bool(subjects.intersection(entry['links']))
+    are enrolled). No page command changes which pages show them."""
+    return {action['subject_id'] for action in registry['actions'].values()} | set(enrolled)
+
+
+def _shows_subject(registry, entry, enrolled=()):
+    """True when the page is a held subject or links to one. Any other feature page moves and merges
+    like any page."""
+    held = _held_subjects(registry, enrolled)
+    return entry['page_id'] in held or bool(held.intersection(entry['links']))
 
 
 def _feature_enrollment(previous, result, enrolled=()):
-    """The pages that show each feature page with no enrollment after an exact move or merge transform.
+    """The pages that show each feature page that is not held, after an exact move or merge transform.
 
     The transform re-keys a page or folds it into another and rewrites the links that named it, so the
-    guard accepts exactly the pages it produces. Accepted and enrolled subjects stay out: their pages are
-    checked strictly."""
-    held = {action['subject_id'] for action in previous['actions'].values()} | set(enrolled)
+    guard accepts exactly the pages it produces. Held subjects stay out: their pages are checked strictly."""
+    held = _held_subjects(previous, enrolled)
     return {entry['page_id']: _shown(result, entry['page_id'], 'feature')
             for entry in previous['pages'].values() if entry['layout'] == 'feature' and entry['page_id'] not in held}
 

@@ -198,7 +198,7 @@ page.
 
 A merge takes 1 to 20 pages of the project of the kept page; a page of another
 project is moved there first. It refuses a project map or a person page on
-either side, a protected rule among the facts, and a page that leaves while it
+either side, a kept page that is a subject of the controller enrollment, a protected rule among the facts, and a page that leaves while it
 holds a narrative, has child pages, is a subject of the controller enrollment
 or links to one, is enrolled with a repository, is linked from a person page, indexes a fact of another page or is selected for
 HOT in `kelmo.toml`. It also refuses while a waiting note selects any page of
