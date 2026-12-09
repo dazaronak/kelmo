@@ -28,7 +28,10 @@ by fast-forward with no entry.
    `0.2.0.dev0` in Python). `tests/test_distribution.py::test_versions_agree` fails when they
    differ. Refresh `uv.lock` with `uv lock`. In the same commit, move the `Unreleased` entries of
    `CHANGELOG.md` under `## [0.2.0] - YYYY-MM-DD`; that section is the release text on GitHub.
-2. Run `ci.yml` by hand once (Actions, CI, "Run workflow"): a manual run builds the full matrix.
+2. If product code changed since the last green full-matrix run, run `ci.yml` by hand once (Actions, CI,
+   "Run workflow"): a manual run builds the full matrix. Skip this step when only tests, docs, CI files,
+   the version or the changelog changed since then: the tag runs the same matrix and publishes nothing
+   when a check fails.
 3. Tag that commit `v` plus the same version and push the tag:
 
    ```sh
