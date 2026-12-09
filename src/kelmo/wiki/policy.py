@@ -29,9 +29,10 @@ def expand(source, vault, overlays, stack=(), anchors=None, unresolved=None):
     if source in stack:
         raise ValueError('anchor cycle')
     anchors = anchors if anchors is not None else anchor_pairs(vault, None)
-    text = overlays.get(source)
-    if text is None:
-        text = source.read_text(encoding='utf-8')
+    if source in overlays and overlays[source] is None:
+        # A page this publication removes is absent for every import that names it.
+        raise FileNotFoundError(str(source))
+    text = overlays[source] if source in overlays else source.read_text(encoding='utf-8')
     output = []
     for line in text.splitlines(keepends=True):
         match = re.fullmatch(r'\s*@(.+?)\s*', line)
@@ -106,9 +107,10 @@ def check(vault, overlays=None, wiki_root=None, budget=None):
                or path.stem.endswith(('-wip', '-backlog')))
         if not hub:
             continue
-        text = overlays.get(path)
-        if text is None:
-            text = path.read_text(encoding='utf-8')
+        if path in overlays and overlays[path] is None:
+            # A page this publication removes has no size to check.
+            continue
+        text = overlays[path] if path in overlays else path.read_text(encoding='utf-8')
         if len(text.encode()) > HUB_BYTE_LIMIT or len(text.splitlines()) > HUB_LINE_LIMIT:
             violations.append('hub size exceeded: ' + str(path.relative_to(wiki)))
     return {'ok': not violations, 'token_limit': limit,

@@ -253,6 +253,9 @@ def test_a_cli_call_its_caller_marks_safe_to_resend_is_sent_again_after_a_cut(da
     (['forget', 'm-1'], False),
     # Its state handler does not pass the key on, so a resend would answer "already registered".
     (['register', 'projects/p/x.md', '--apply', '--idempotency-key', 'k-1'], False),
+    # A removal is a write whichever way it is called; its plan hash, not a resend, makes a retry safe.
+    (['remove', 'projects/p/x.md'], False),
+    (['remove', 'projects/p/x.md', '--apply', '--plan-sha256', '0' * 64, '--idempotency-key', 'k-1'], False),
 ])
 def test_the_cli_lets_a_read_or_a_keyed_write_be_sent_again(tmp_path, monkeypatch, argv, resend):
     """A command that changes nothing, or a write whose own key the server settles once, may go again after a

@@ -272,6 +272,7 @@ def slug_of(text):
 
 def _taken(service, registry, target, page_id):
     return (target in registry['pages'] or target in registry['redirects']
+            or target in engine.removed_paths(registry)
             or page_id in engine.identity_namespace(registry) or os.path.lexists(service.config.wiki / target))
 
 
@@ -317,7 +318,8 @@ def new_work_page(service, registry, project, new_work, *, allocate=False, exist
         if not _taken(service, registry, target, page_id):
             return opened
     target = f'{directory}/{slug}.md'
-    if target in registry['pages'] or target in registry['redirects']:
+    if (target in registry['pages'] or target in registry['redirects']
+            or target in engine.removed_paths(registry)):
         raise KelmoError('E_INPUT', 'Page ' + target + ' is already registered; select it with --target.')
     if f'{directory.replace("/", "-")}-{slug}' in engine.identity_namespace(registry):
         raise KelmoError('E_INPUT', 'Page ID ' + f'{directory.replace("/", "-")}-{slug}'
@@ -337,9 +339,15 @@ def resolve_target(registry, name):
     by_id = {entry.get('page_id'): target for target, entry in registered.items()}
     stripped = name.strip().lstrip('/')
     candidates = [stripped, stripped + '.md'] if not stripped.endswith('.md') else [stripped]
+    removed = engine.removed_paths(registry)
     for candidate in candidates:
         if candidate in registered:
             return candidate
+        if candidate in removed:
+            raise KelmoError('E_INPUT', 'Page ' + candidate + ' was removed on '
+                             + str(removed[candidate].get('removed_at'))[:10]
+                             + '. Select another registered page, or name no target to write to the '
+                               'project map.')
         # A redirect names the page ID that now holds a moved target.
         moved = registry.get('redirects', {}).get(candidate)
         if moved in by_id:

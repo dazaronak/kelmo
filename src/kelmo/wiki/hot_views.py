@@ -233,10 +233,10 @@ def project_maps(registry):
 
 def _page_text(rendered_pages, wiki_root, target):
     path = wiki_root / PurePosixPath(target)
-    text = rendered_pages.get(path)
-    if text is None and path.is_file():
-        text = path.read_bytes().decode('utf-8')
-    return text
+    if path in rendered_pages:
+        # A page this publication removes is rendered as None: it is absent, never read back from disk.
+        return rendered_pages[path]
+    return path.read_bytes().decode('utf-8') if path.is_file() else None
 
 
 def render_all(registry, rendered_pages, wiki_root, hot_root, max_bytes=DEFAULT_MAX_BYTES, *, generation=None, selection=None):

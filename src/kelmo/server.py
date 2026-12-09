@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+import dataclasses
 from dataclasses import dataclass
 from pathlib import Path, PurePath
 
@@ -172,6 +173,18 @@ class OriginBindings:
         if not isinstance(origin, Origin) or self._issued.get(id(origin)) is not origin:
             raise ValueError('Origin was not issued by this trusted binding.')
         return self._clients[origin.client_id]
+
+    def narrow(self, client_id, on_disk):
+        """Drop what the profile on disk no longer grants this client. A running server keeps the profile
+        it loaded, so without this a revoked authority would work until the next restart. Nothing is ever
+        added here: a grant takes effect with the restart that loads it."""
+        loaded, current = self._clients.get(client_id), on_disk._clients.get(client_id)
+        if loaded is None or current is None:
+            return
+        kept = tuple(name for name in loaded.repository_ids if name in current.repository_ids)
+        requester = loaded.requester and current.requester
+        if kept != tuple(loaded.repository_ids) or requester != loaded.requester:
+            self._clients[client_id] = dataclasses.replace(loaded, requester=requester, repository_ids=kept)
 
     def require_requester(self, origin):
         if not self.validate(origin).requester:
@@ -1499,6 +1512,12 @@ OPERATIONS = {
     # `kelmo register`: the entries are previewed by a read and published by a write.
     'register_preview': (False, {'targets': ((list,), True), 'kind': ((str,), False), 'summary': ((str,), False)}),
     'register': (True, {'targets': ((list,), True), 'kind': ((str,), False), 'summary': ((str,), False)}),
+    # `kelmo remove`: the plan is previewed by a read and published by a write that repeats its hash. Both
+    # need a requester-enrolled client: the verb removes pages of any project.
+    'remove_preview': (False, {'targets': ((list,), True), 'accept_dangling_links': ((bool,), False),
+                               'accept_text_loss': ((bool,), False)}),
+    'remove': (True, {'targets': ((list,), True), 'plan_sha256': ((str,), True),
+                      'accept_dangling_links': ((bool,), False), 'accept_text_loss': ((bool,), False)}),
     # `queue retry`: requeue a failed operation this client captured, as the local repair does.
     'retry': (True, {'operation_id': ((str,), True)}),
 }
@@ -1923,7 +1942,11 @@ class ClientSession:
     def read_register_preview(self, targets, kind='topic', summary=''):
         return self.service.register(targets, kind=kind, summary=summary)
 
-    # Writes; every one passes the ledger, the fence and the archive writer check first.
+    def read_remove_preview(self, targets, accept_dangling_links=False, accept_text_loss=False):
+        # Any enrolled client may read the plan: it shows what the client can already read page by page.
+        self.profile.contexts.require_origin(self.origin)
+        return self.service.remove_pages(targets, accept_dangling_links=accept_dangling_links,
+                                         accept_text_loss=accept_text_loss)
 
     def write_compat(self, key, tool, arguments):
         from .mcp import compat
@@ -1995,6 +2018,13 @@ class ClientSession:
     def write_register(self, key, targets, kind='topic', summary=''):
         # Registration is idempotent by itself: a registered target is reported, never registered twice.
         return self.service.register(targets, kind=kind, summary=summary, apply=True)
+
+    def write_remove(self, key, targets, plan_sha256, accept_dangling_links=False, accept_text_loss=False):
+        # A plan this vault already published answers as applied, so a resend under any key is safe.
+        self.profile.contexts.require_origin(self.origin, requester=True)
+        return self.service.remove_pages(targets, apply=True, plan_sha256=plan_sha256, remote=True,
+                                         accept_dangling_links=accept_dangling_links,
+                                         accept_text_loss=accept_text_loss)
 
     def write_forget(self, key, memory_id, reason=None):
         return self.service._forget(memory_id, self.origin, reason=reason, idempotency_key=self._scoped(key))

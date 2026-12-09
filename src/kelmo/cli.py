@@ -104,7 +104,7 @@ def shared_opener(root, profile_path):
 # file or standard input is read and checked by the CLI and sent as content. Hooks (phase 8), the worker
 # and the operator verbs move with their phases.
 DAEMON_COMMANDS = frozenset({'status', 'trace', 'logs', 'show', 'forget', 'list', 'search', 'graph', 'pages',
-                             'page', 'queue', 'add', 'promote', 'create', 'reconcile', 'register', 'tool',
+                             'page', 'queue', 'add', 'promote', 'create', 'reconcile', 'register', 'remove', 'tool',
                              'context', 'resolution', 'worker', 'dream', 'client'})
 STDIN_COMMANDS = frozenset({'tool', 'resolution'})
 # What a state core lends to a command it runs for the CLI (`state.cli`): its Service, and the command's
@@ -453,7 +453,8 @@ def dispatch(args, commands):
             return admin.inspect(root, args.profile)
         if args.action == 'enroll':
             return admin.enroll(root, args.profile, args.client_id, args.machine_tag,
-                                repository_ids=args.repository_id, requester=args.requester, apply=args.apply)
+                                repository_ids=args.repository_id, requester=args.requester,
+                                replace=args.replace, apply=args.apply)
         if args.action == 'repository':
             return admin.enroll_repository(root, args.profile, args.repository_id, args.root,
                                            args.remote, project=args.project, apply=args.apply)
@@ -658,6 +659,10 @@ def dispatch(args, commands):
             return service.reconcile(args.text, args.target)
         if args.command == 'register':
             return service.register(args.targets, kind=args.kind, summary=args.summary, apply=args.apply)
+        if args.command == 'remove':
+            return service.remove_pages(args.targets, apply=args.apply, plan_sha256=args.plan_sha256,
+                                        accept_dangling_links=args.accept_dangling_links,
+                                        accept_text_loss=args.accept_text_loss)
         if args.command == 'tool':
             from .mcp import compat
             raw = read_input(EXECUTOR_INPUT_LIMIT + 1)

@@ -96,6 +96,53 @@ only committed, unedited files, never a person page, and reports a target that
 is already registered instead of registering it twice. After it, notes select
 the page with `--target` like any other.
 
+A wiki file leaves the same way, without a model. `kelmo remove PAGE...` shows
+the plan and its `plan_sha256`; `kelmo remove PAGE... --apply --plan-sha256
+PLAN_SHA256` publishes that plan. The manifest of a generation pins every path
+of the knowledge tree, so a file deleted by hand makes every read fail; this
+command removes the files and writes the manifest for the tree without them in
+one publication. It takes two kinds of target:
+
+- an unregistered file. It must be committed and unedited. The registry does not
+  change. The whole file is hand-written text, so the command asks for
+  `--accept-text-loss`.
+- a registered page with no fact and no narrative. Its entry leaves the registry
+  and its ID leaves the links of other pages. The path stays reserved for good:
+  the registry keeps a record of the removal, no later page can take the name,
+  and a note that names the page with `--target` is refused and told so.
+
+A fact never leaves the registry, so a page that holds one is refused, and the
+refusal lists the facts. Also refused: a project map, a person page, a page with
+child pages, a page selected for HOT in `kelmo.toml`, a page that a waiting note
+selected, a file an instruction file imports, and a page that a registered fact
+links to. Two losses are accepted only by name. `--accept-dangling-links`
+accepts that hand-written text of other files keeps links to a removed page.
+`--accept-text-loss` accepts the loss of hand-written text: an unregistered
+file, or the own text of a registered page. Both cover every page of the
+command.
+
+The preview runs the checks of the publication up to the write. It lists every
+refusal at once, each with the page it concerns; a plan with a refusal has no
+`plan_sha256`. Otherwise it shows what is removed, the links left dangling, the
+pages that lose a link, the text that would be lost and the command that applies
+it. The hash covers all of that, so `--apply` refuses when anything the reviewer
+read has changed, a new link included. The answer of an apply names the commit
+in the knowledge repository; its message lists what was removed and what loss
+was accepted. Text removed with a page is still in that repository at the commit
+before, and it comes back only as a new page under another name.
+
+An apply that is sent twice, as after a lost answer, answers as applied with the
+same commit. A path that names no file is refused as a mistake; a page removed
+earlier is reported as already removed.
+
+From a shared client, any enrolled client may read the plan. A client with
+requester authority may apply a plan that accepts no loss, which means empty
+registered pages and neither flag. A plan that accepts a loss is applied on the
+server host, with the command the preview prints. The hash proves that what is
+applied is what was previewed; it does not prove that a person read it, and this
+is where that person stands. A removal is sent at once or refused: it never
+waits in the client outbox.
+
 Shared clients submit through their durable outbox. `--wait` observes the server
 worker and `--wait-timeout` bounds that observation. MCP `memory_create` returns a
 capture receipt; use `memory_trace` to determine whether publication completed.

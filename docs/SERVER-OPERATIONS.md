@@ -35,8 +35,16 @@ kelmo --vault /srv/memory server repository --profile /srv/config/server.json --
 kelmo --vault /srv/memory server enroll --profile /srv/config/server.json --client-id project-laptop --machine-tag laptop --repository-id example --apply
 ```
 
-A conflicting existing identity is refused. These commands add enrollments;
-changing an existing grant requires an explicit reviewed profile edit.
+A conflicting existing identity is refused. These commands add enrollments. To
+change what an enrolled client may do, run `server enroll` again with
+`--replace`: the client's whole enrollment becomes exactly the machine tag,
+repositories and `--requester` flag of that command, so name every repository it
+should keep. The command prints the enrollment `before` and `after` and the list
+of `changes`, for example `requester: true -> false`, with and without
+`--apply`. A running server drops an authority or a repository that the profile
+no longer grants at the next request of that client; one that the profile adds
+takes effect after the server restarts. A repository binding still changes only
+through a reviewed profile edit.
 
 ## Writer changes and recovery
 

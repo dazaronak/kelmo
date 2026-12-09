@@ -66,9 +66,11 @@ def _within_root(path, root):
 def audit(vault, overlays=None, wiki_root=None, source_paths=None, *, source_texts=None):
     overlays = overlays or {}
     root = Path(wiki_root).resolve() if wiki_root is not None else vault / 'knowledge/wiki'
-    files = {p for p in root.glob('**/*.md') if p.is_file() and _within_root(p, root)} | {
+    # An overlay of None is a page this publication removes: it is absent, not a page with bad metadata.
+    removed = {p for p, text in overlays.items() if text is None}
+    files = ({p for p in root.glob('**/*.md') if p.is_file() and _within_root(p, root)} | {
         p for p in overlays if _within_root(p, root)
-    }
+    }) - removed
     relative = {str(p.relative_to(root)): p for p in files}
     contents = {name: overlays[path] if path in overlays else path.read_bytes()
                 for name, path in relative.items()}
@@ -111,6 +113,76 @@ def audit(vault, overlays=None, wiki_root=None, source_paths=None, *, source_tex
     return {'broken': sorted(set(broken)), 'ambiguous': sorted(set(ambiguous)),
             'edges': len(edges), 'pages_with_backlinks': len(backlinks),
             'unresolved': unresolved, 'metadata_errors': index.metadata_errors}
+
+
+MARKDOWN_LINK = re.compile(r'\]\(\s*<?([^)\s>#]+\.md)(?:#[^)\s>]*)?>?[^)]*\)')
+
+
+WIKILINK = re.compile(r'\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]')
+
+
+def _names(target, registry):
+    """Every spelling a wikilink may use for `target` when the alias index cannot answer."""
+    stem = target[:-3] if target.endswith('.md') else target
+    names = {stem, stem.rsplit('/', 1)[-1]}
+    entry = (registry or {}).get('pages', {}).get(target) or {}
+    names.update(str(alias) for alias in entry.get('aliases') or ())
+    if entry.get('page_id'):
+        names.add(entry['page_id'])
+    return {slugify(name) for name in names} | {name.casefold() for name in names}
+
+
+def inbound(wiki_root, targets, registry=None):
+    """Links to any of `targets` from other wiki files, split by who owns the linking text.
+
+    `managed` are `[[wikilinks]]` inside a kb region: text of registered facts, which only a note can
+    change. `hand_written` are wikilinks and relative Markdown links outside kb regions. Each is
+    (source, line, link). Relative Markdown links inside a kb region are the navigation the publisher
+    renders from the registry and follow it, so they are not counted.
+
+    Every line of every file is read here, so a link is counted on each line it stands on and a file
+    with broken metadata is read like any other. When the alias index cannot resolve a name because
+    some file has broken metadata, the name counts as a link to a target it could spell: the target's
+    path, its last segment, its page ID or a registered alias. That errs toward reporting a link.
+    """
+    root = Path(wiki_root).resolve()
+    targets = set(targets)
+    files = sorted(p for p in root.glob('**/*.md') if p.is_file() and _within_root(p, root))
+    contents = {p.relative_to(root).as_posix(): p.read_bytes() for p in files}
+    index = LinkIndex(contents)
+    spellings = {target: _names(target, registry) for target in targets}
+    managed, hand_written = [], []
+    for source, raw in contents.items():
+        if source in targets:
+            continue
+        text = raw.decode('utf-8', 'replace')
+        inside, resolved = False, {}
+        for number, line in enumerate(text.split('\n'), 1):
+            if '<!-- kb -->' in line:
+                inside = True
+            kb = inside
+            if '<!-- /kb -->' in line:
+                inside = False
+            for match in WIKILINK.finditer(line):
+                name = match.group(1).strip()
+                if name not in resolved:
+                    try:
+                        resolved[name] = bool(targets.intersection(index.resolve(name, source)))
+                    except ValueError:
+                        key = name[:-3] if name.endswith('.md') else name
+                        keys = {key.casefold(), slugify(key), slugify(key.rsplit('/', 1)[-1])}
+                        resolved[name] = any(keys & spelled for spelled in spellings.values())
+                if resolved[name]:
+                    (managed if kb else hand_written).append((source, number, name))
+            if kb:
+                continue
+            for match in MARKDOWN_LINK.finditer(line):
+                href = match.group(1)
+                if '://' in href:
+                    continue
+                if posixpath.normpath(posixpath.join(posixpath.dirname(source), href)) in targets:
+                    hand_written.append((source, number, href))
+    return {'managed': sorted(set(managed)), 'hand_written': sorted(set(hand_written))}
 
 
 def audit_managed(vault, registry, wiki_root=None, overlays=None):

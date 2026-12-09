@@ -76,6 +76,21 @@ def test_managed_link_health_ignores_existing_ordinary_links_in_same_page(tmp_pa
 
 
 
+def test_link_audit_treats_a_removed_page_as_absent(tmp_path):
+    wiki = tmp_path / 'wiki'
+    (wiki / 'notes').mkdir(parents=True)
+    (wiki / 'home.md').write_text('# Home\n\n<!-- kb -->\n- [[kept]] and [[gone]]\n<!-- /kb -->\n')
+    (wiki / 'notes/kept.md').write_text('# Kept\n')
+    (wiki / 'gone.md').write_text('# Gone\n')
+    registry = {'facts': {'fixture.fact': {'target': 'home.md'}}}
+    assert links.audit_managed(tmp_path / 'data', registry, wiki_root=wiki)['broken'] == []
+    removal = {wiki / 'gone.md': None}
+    report = links.audit_managed(tmp_path / 'data', registry, wiki_root=wiki, overlays=removal)
+    # The page that leaves no longer resolves, and it does not make the short link to another page fail.
+    assert report['broken'] == [('home.md', 'gone')]
+    assert report['metadata_errors'] == []
+
+
 def prepare_roots(tmp_path):
     """A vault whose knowledge repository is selected apart from its data root (schema 2)."""
     from kelmo.service import Service

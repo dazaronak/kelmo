@@ -1439,6 +1439,68 @@
   {
     "access": "write",
     "arguments": {
+      "accept_dangling_links": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
+      "accept_text_loss": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
+      "plan_sha256": {
+        "required": true,
+        "types": [
+          "string"
+        ]
+      },
+      "targets": {
+        "required": true,
+        "types": [
+          "array"
+        ]
+      }
+    },
+    "lanes": [
+      "write"
+    ],
+    "name": "state.remove",
+    "replay": "keyed"
+  },
+  {
+    "access": "read",
+    "arguments": {
+      "accept_dangling_links": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
+      "accept_text_loss": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
+      "targets": {
+        "required": true,
+        "types": [
+          "array"
+        ]
+      }
+    },
+    "lanes": [
+      "read"
+    ],
+    "name": "state.remove_preview",
+    "replay": "read"
+  },
+  {
+    "access": "write",
+    "arguments": {
       "operation_id": {
         "required": true,
         "types": [
