@@ -6,6 +6,8 @@ entry here.
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-09
+
 ### Added
 
 - `kelmo remove PAGE...` removes wiki files in one publication. No command removed a file before, and a
