@@ -538,6 +538,10 @@ class Service:
                                          removed_at=datetime.now(timezone.utc).isoformat(timespec='seconds'))
         return dict(current, applied=True, commit=commit)
 
+    def _enrolled_subjects(self):
+        """The controller's enrolled subjects a page command must leave in place; none without enrollment."""
+        return {} if self.context_bindings is None else self.context_bindings.subjects()
+
     def move_pages(self, sources, project, *, apply=False, plan_sha256=None):
         """Move registered pages into another project in one publication, without a model.
 
@@ -559,7 +563,8 @@ class Service:
         names = _wiki_paths(sources)
 
         def plan():
-            return engine.move_plan(self.root, names, project, waiting=self._waiting_targets())
+            return engine.move_plan(self.root, names, project, waiting=self._waiting_targets(),
+                                    enrolled=self._enrolled_subjects())
 
         if not apply:
             current = plan()
@@ -573,7 +578,7 @@ class Service:
             current, done = self._reviewed_plan(plan, plan_sha256, engine.MOVE_TRAILER, 'move')
             if done:
                 return done
-            commit = engine.move_pages(self.root, current)
+            commit = engine.move_pages(self.root, current, enrolled=self._enrolled_subjects())
         return dict(current, applied=True, commit=commit)
 
     def merge_pages(self, sources, into, *, merge_file=None, apply=False, plan_sha256=None, accept_text_loss=False,
@@ -605,6 +610,7 @@ class Service:
 
         def plan():
             return engine.merge_plan(self.root, names, into, merge_file=merge_file,
+                                     enrolled=self._enrolled_subjects(),
                                      waiting=self._waiting_targets(), accept_text_loss=accept_text_loss,
                                      accept_dangling_links=accept_dangling_links)
 
@@ -660,7 +666,8 @@ class Service:
         with coordinator_lock(self.config):
             recover_publications(self)
             commit = engine.applied_plan(self.root, engine.MERGE_TRAILER, plan_sha256) or engine.merge_pages(
-                self.root, names, into, plan_sha256, accept_text_loss=accept_text_loss)
+                self.root, names, into, plan_sha256, accept_text_loss=accept_text_loss,
+                enrolled=self._enrolled_subjects())
         result = {key: value for key, value in (current or {}).items() if key != 'prepared'}
         return dict(result, applied=True, commit=commit, plan_sha256=plan_sha256)
 

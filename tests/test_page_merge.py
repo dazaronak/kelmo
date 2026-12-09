@@ -97,12 +97,56 @@ def test_a_merge_refuses_other_projects_maps_and_itself(world):
     messages = ' '.join(row['message'] for row in refused)
     assert 'project map' in messages and 'into itself' in messages and 'not registered' in messages
     assert 'project map' in ' '.join(row['message'] for row in world.service.merge_pages([NOTES], HUB)['refused'])
-    # A page that shows a feature would hand that link to the kept page, against the feature's enrollment.
+    # A page that shows an action would hand that link to the kept page, against the action's enrollment.
     from kelmo.wiki import engine
     registry = world.registry()
     registry['pages'][OTHER]['links'] = ['app-feature']
-    assert 'by enrollment' in engine._merge_sources(registry, [OTHER], NOTES)[0][1]
-    assert 'feature page' in engine._merge_sources(registry, [NOTES], FEATURE)[0][1]
+    assert engine._merge_sources(registry, [OTHER], NOTES) == []
+    assert engine._merge_sources(registry, [NOTES], FEATURE) == []
+    # The controller enrollment and repositories hold a page as an accepted action does.
+    assert 'enrolled feature' in engine._merge_sources(registry, [OTHER], NOTES, {'app-feature': 'feature'})[0][1]
+    registry['pages'][REVIEW]['repositories'] = ['repo-1']
+    assert 'repository' in engine._merge_sources(registry, [REVIEW], NOTES)[0][1]
+    registry['actions']['review'] = {'subject_id': 'app-feature', 'subject_kind': 'feature'}
+    assert 'shows an action' in engine._merge_sources(registry, [OTHER], NOTES)[0][1]
+
+
+def test_a_feature_in_the_controller_enrollment_does_not_merge(world):
+    world.service.context_bindings = world.contexts(features={})
+    refused = world.service.merge_pages([FEATURE], NOTES)['refused']
+    assert any(row['target'] == FEATURE and 'enrolled feature' in row['message'] for row in refused)
+    # Nor does a page merge into it: the preview refuses before any fact moves.
+    refused = world.service.merge_pages([OTHER], FEATURE)['refused']
+    assert any(row['target'] == FEATURE and 'enrolled feature' in row['message'] for row in refused)
+
+
+def test_a_page_merges_into_a_feature_page(world):
+    plan = world.service.merge_pages([OTHER], FEATURE, merge_file=merge_file(
+        facts=[{'fact_key': 'app.export', 'text': 'Exports run nightly; archive notes are frozen.'}],
+        merged=[{'fact_key': 'app.archive', 'into': 'app.export'}]))
+    assert 'refused' not in plan, plan
+    applied = world.service.merge_pages([OTHER], FEATURE, merge_file=merge_file(
+        facts=[{'fact_key': 'app.export', 'text': 'Exports run nightly; archive notes are frozen.'}],
+        merged=[{'fact_key': 'app.archive', 'into': 'app.export'}]), apply=True, plan_sha256=plan['plan_sha256'])
+    after = world.registry()
+    assert applied['applied'] is True and OTHER not in after['pages']
+    assert after['pages'][FEATURE]['layout'] == 'feature' and after['redirects'][OTHER] == 'app-feature'
+    assert (after['facts']['app.archive']['status'], after['facts']['app.archive']['target']) == ('retired', FEATURE)
+
+
+def test_a_feature_page_merges_into_another_page_and_its_path_redirects(world):
+    from kelmo.projects import resolve_bound_work
+    changes = dict(facts=[{'fact_key': 'app.notes-scope', 'text': 'Notes cover the export pipeline; it runs nightly.'}],
+                   merged=[{'fact_key': 'app.export', 'into': 'app.notes-scope'}])
+    # The fixture's feature page carries hand-written prose, so the caller accepts its loss.
+    plan = world.service.merge_pages([FEATURE], NOTES, merge_file=merge_file(**changes), accept_text_loss=True)
+    assert 'refused' not in plan, plan.get('refused')
+    applied = world.service.merge_pages([FEATURE], NOTES, merge_file=merge_file(**changes), apply=True,
+                                        plan_sha256=plan['plan_sha256'], accept_text_loss=True)
+    after = world.registry()
+    assert applied['applied'] is True and FEATURE not in after['pages']
+    assert after['redirects'][FEATURE] == 'app-notes' and after['facts']['app.export']['target'] == NOTES
+    assert resolve_bound_work(after, 'app', None, 'feature') == NOTES
 
 
 def test_the_applied_plan_is_the_reviewed_one(world):

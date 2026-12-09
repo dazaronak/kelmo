@@ -1708,9 +1708,7 @@ class Editor:
         if not isinstance(contexts, ContextBindings) or contexts.bindings is not self.service.bindings:
             raise KelmoError('E_BINDING', 'Feature enrollment must come from this service\'s trusted ContextBindings.')
         features = {feature: sorted(paths) for feature, paths in contexts.feature_pages.items()}
-        subjects = {action.subject_id: action.subject_kind for action in contexts.actions.values()}
-        subjects.update({feature: 'feature' for feature in features})
-        return features, subjects
+        return features, contexts.subjects()
 
     def edit(self, source_operation_id, *, origin, idempotency_key, project, selected, executor,
              budget_tokens, rule_change=False, contexts=None, link_pages=False, resolution_claim=None,
