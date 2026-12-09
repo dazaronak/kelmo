@@ -21,6 +21,7 @@ from kelmo.creation import (DREAM_TASKS, SESSION_TASKS, CommandExecutor, instruc
                             require_same_instructions)
 from kelmo.errors import VaultFailure
 from kelmo.executor import identity
+from module_clock import own_clock
 from test_alerts import messages, recorder
 from test_dreaming_batched_apply import BatchModel, capture, charged_parkings, editor_mode, facts_of, long_notes, pending_pass
 from test_editor_scoping import FEATURE, build_world
@@ -312,7 +313,7 @@ def test_a_question_that_fails_does_not_lift_a_difference_already_known(tmp_path
             forget()   # a new process knows the difference only from the record
         else:          # the same process a long while later: its memory of the answer has expired
             creation._UNASKED.clear()
-            monkeypatch.setattr(creation.time, 'monotonic', lambda: clock + 4000 * (process + 1))
+            own_clock(monkeypatch, creation, monotonic=lambda: clock + 4000 * (process + 1))
         with pytest.raises(VaultFailure, match='for edit_pages. Its answers'):
             instructions_standing(argv, 30, settings, creation.EDITOR_TASKS)
         with pytest.raises(VaultFailure, match='for extract. Its answers'):
@@ -373,7 +374,7 @@ def test_an_equal_answer_is_believed_for_a_while_and_a_refusal_is_repeated_from_
     assert calls.read_text() == 'x'
     # A minute later the refused command is asked again: the repair is a person's and is seen soon.
     clock = creation.time.monotonic()
-    monkeypatch.setattr(creation.time, 'monotonic', lambda: clock + 61)
+    own_clock(monkeypatch, creation, monotonic=lambda: clock + 61)
     with pytest.raises(VaultFailure):
         instructions_standing(other)
     assert calls.read_text() == 'xx'
@@ -520,11 +521,11 @@ def test_a_known_difference_is_asked_about_again_within_a_minute_however_often_t
     monkeypatch.setattr(creation, 'execute', answer)
     clock = creation.time.monotonic()
     for minute in range(1, 7):
-        monkeypatch.setattr(creation.time, 'monotonic', lambda: clock + 61 * minute)
+        own_clock(monkeypatch, creation, monotonic=lambda: clock + 61 * minute)
         with pytest.raises(VaultFailure):
             instructions_standing(argv, 30, settings, creation.EDITOR_TASKS)
     assert len(calls) == 6, 'one question a minute, not one an hour'
-    monkeypatch.setattr(creation.time, 'monotonic', lambda: clock + 61 * 7)
+    own_clock(monkeypatch, creation, monotonic=lambda: clock + 61 * 7)
     assert instructions_standing(argv, 30, settings, creation.EDITOR_TASKS) == 'same'
     assert the_entry(settings)['standing'] == 'same'
 

@@ -9,6 +9,7 @@ import threading
 
 from kelmo.core.edge_core import OwnerLock
 from kelmo.errors import KelmoError
+from module_clock import own_clock
 
 
 class Context:
@@ -256,7 +257,7 @@ def test_a_waiter_woken_after_its_deadline_gives_up_though_the_lock_is_free(monk
     lock = OwnerLock()
     arrived = count_waits(lock, monkeypatch)
     clock = [100.0]
-    monkeypatch.setattr(edge_core.time, 'monotonic', lambda: clock[0])
+    own_clock(monkeypatch, edge_core, monotonic=lambda: clock[0])
     lock.acquire()
     waiter = call_in_thread(take, lock, timeout=1.0)
     assert arrived.acquire(timeout=5)
@@ -289,7 +290,7 @@ def test_a_waiter_woken_after_its_time_ran_out_does_not_take_the_lock(monkeypatc
     lock = OwnerLock()
     lock._holder, lock._count = 'another thread', 1
     clock = [100.0]
-    monkeypatch.setattr(edge_core.time, 'monotonic', lambda: clock[0])
+    own_clock(monkeypatch, edge_core, monotonic=lambda: clock[0])
 
     def released_while_waiting(timeout=None):
         clock[0] += 10  # the waiter's 1 s ran out while it waited

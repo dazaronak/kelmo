@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from module_clock import own_clock
 from test_action_state import world_factory as world_factory  # noqa: F401
 from test_shared_context import profile_value, server_config, shared as shared  # noqa: F401
 
@@ -740,7 +741,7 @@ def test_session_start_has_one_deadline_and_falls_back_to_the_labelled_cache(sha
     monkeypatch.setattr(module, 'START_DEADLINE_SECONDS', 5)
     ClientService(client).capture('Queued offline.', 'offline-start.md', idempotency_key='offline-start')
     now[0] = 100.0
-    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
+    own_clock(monkeypatch, module, monotonic=lambda: now[0])
     started = now[0]
     context = hook(client, 'start', {'cwd': str(shared.app)})['hookSpecificOutput']['additionalContext']
     assert now[0] - started < module.START_DEADLINE_SECONDS
@@ -932,27 +933,16 @@ def test_a_write_that_cannot_fit_one_frame_is_refused_before_it_is_queued(shared
 
 def test_session_start_keeps_time_for_the_cache_when_the_flush_lock_is_held(shared, monkeypatch):
     import fcntl
-    import time
     from kelmo import client as module
     client = shared.client()
     client.context(str(shared.app))
     monkeypatch.setattr(module, 'START_DEADLINE_SECONDS', 1.5)
     now = [100.0]
 
-    class Clock:
-        """The client module's own clock: any other thread of the process keeps the real one, so its sleeps
-        cannot spend this deadline."""
+    def advance(seconds):
+        now[0] += seconds
 
-        def __getattr__(self, name):
-            return getattr(time, name)
-
-        def monotonic(self):
-            return now[0]
-
-        def sleep(self, seconds):
-            now[0] += seconds
-
-    monkeypatch.setattr(module, 'time', Clock())
+    own_clock(monkeypatch, module, monotonic=lambda: now[0], sleep=advance)
     with (client.profile.state / 'flush.lock').open('a') as other:
         fcntl.flock(other, fcntl.LOCK_EX)
         started = now[0]
@@ -1333,7 +1323,7 @@ def _growing_os(monkeypatch, module, grown_after_calls):
 
     proxy.fstat = fstat
     monkeypatch.setattr(module, 'os', proxy)
-    monkeypatch.setattr(module.time, 'sleep', lambda seconds: None)
+    own_clock(monkeypatch, module, sleep=lambda seconds: None)
     return calls
 
 
@@ -1393,7 +1383,7 @@ def test_transcript_replaced_during_the_read_is_skipped_quietly(shared, tmp_path
 
     proxy.fstat = fstat
     monkeypatch.setattr(module, 'os', proxy)
-    monkeypatch.setattr(module.time, 'sleep', lambda seconds: None)
+    own_clock(monkeypatch, module, sleep=lambda seconds: None)
     assert module.hook(client, 'session-checkpoint', {'transcript_path': str(source), 'session_id': 'native-1'},
                        'claude') == {}
     assert client.outbox.pending() == []

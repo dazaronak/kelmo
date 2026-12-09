@@ -6,6 +6,7 @@ import pytest
 from kelmo.config import Config
 from kelmo.errors import KelmoError
 from kelmo.service import Service
+from module_clock import own_clock
 
 # The database lock has a 60 s fallback; the capture's own 2 s budget must end inside the 10 s test guard.
 GRANT = 10.0
@@ -335,7 +336,7 @@ def test_expired_deadline_does_not_accept_job(tmp_path, monkeypatch):
     from kelmo import sessions as module
     sessions, enrolled, source = setup(tmp_path)
     times = iter([0, 2, 2, 2])
-    monkeypatch.setattr(module.time, 'monotonic', lambda: next(times, 2))
+    own_clock(monkeypatch, module, monotonic=lambda: next(times, 2))
     with pytest.raises(KelmoError) as error:
         sessions.capture('claude', 'native', source, enrolled, 'PreCompact', time_budget=1)
     assert error.value.code == 'E_CAPTURE_RETRY'

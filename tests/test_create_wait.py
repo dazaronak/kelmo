@@ -3,6 +3,7 @@ import pytest
 
 from kelmo.errors import KelmoError
 from kelmo.mcp import awaited, server
+from module_clock import own_clock
 
 
 class RecordingVault:
@@ -50,7 +51,7 @@ def test_awaited_pauses_the_client_between_polls_and_never_sleeps(monkeypatch):
     def no_sleep(seconds):
         raise AssertionError('awaited slept instead of pausing the client')
 
-    monkeypatch.setattr(mcp.time, 'sleep', no_sleep)
+    own_clock(monkeypatch, mcp, sleep=no_sleep)
     selected = FollowedWrite()
     result = {'operation': {'id': 'op-1', 'state': 'queued', 'terminal': False}}
     final = awaited(selected, result, 30)

@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from kelmo.client import Unbound
 from kelmo.core.edge_core import EdgeCore
 from kelmo.errors import KelmoError
+from module_clock import own_clock
 
 OPERATION = 'op-synthetic-1'
 # Times are chosen far apart, so a thread starved of CPU under parallel shards, or a sleep woken late where the
@@ -328,7 +329,7 @@ def test_a_take_back_woken_after_the_deadline_fails_busy(profile, monkeypatch):
             left = client.time_left()
             sleep(seconds if left is None else max(seconds, left + 0.05))
 
-        monkeypatch.setattr(edge_core_module.time, 'sleep', late)
+        own_clock(monkeypatch, edge_core_module, sleep=late)
         try:
             result = create_wait(core, DEADLINE)
         except KelmoError as error:
