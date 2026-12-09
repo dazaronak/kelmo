@@ -445,6 +445,76 @@ class Service:
         return {'applied': published, 'registered': sorted(entries), 'already_registered': already,
                 'entries': entries}
 
+    def remove_pages(self, targets, *, apply=False, plan_sha256=None, accept_dangling_links=False,
+                     accept_text_loss=False, remote=False):
+        """Remove unregistered wiki files and empty registered pages in one publication, without a model.
+
+        Without `apply` this only reports the plan: its `plan_sha256`, or every refusal that stops it.
+        With `apply` and that hash the worker lock is taken, every prepared intent finishes first, the
+        plan is computed again and published only when it is still the reviewed one. A fact never
+        leaves the registry: a page that holds one is refused. A plan this vault already published
+        answers as applied, with its commit, so a retry after a lost answer changes nothing. `remote`
+        marks a request from another machine: it applies only a plan that accepts no loss.
+        """
+        from . import creation
+        from .publication import coordinator_lock, recover_publications
+        if (not isinstance(targets, (list, tuple)) or not targets or len(targets) > 100
+                or not all(isinstance(target, str) and target.strip() for target in targets)
+                or type(accept_dangling_links) is not bool or type(accept_text_loss) is not bool
+                or type(apply) is not bool):
+            raise KelmoError('E_INPUT', 'Remove 1-100 wiki paths.')
+        if plan_sha256 is not None and (not isinstance(plan_sha256, str)
+                                        or not re.fullmatch(r'[0-9a-f]{64}', plan_sha256)):
+            raise KelmoError('E_INPUT', 'A plan_sha256 is the 64-character value the preview printed.')
+        if apply != (plan_sha256 is not None):
+            raise KelmoError('E_INPUT', 'Apply a removal with both --apply and --plan-sha256 PLAN_SHA256, the '
+                                       'value its preview printed; without them the command only previews.')
+        names = []
+        for target in targets:
+            name = target.strip().lstrip('/')
+            names.append(name if name.endswith('.md') else name + '.md')
+        command = ' '.join(['kelmo remove', *names, *(['--accept-dangling-links'] if accept_dangling_links else []),
+                            *(['--accept-text-loss'] if accept_text_loss else [])])
+
+        def plan():
+            waiting = [(operation['id'], request.get('selected', []))
+                       for operation, request in creation.pending_operations(self, include_unarchived=True)]
+            return engine.removal_plan(self.root, names, waiting=waiting,
+                                       accept_dangling_links=accept_dangling_links,
+                                       accept_text_loss=accept_text_loss)
+
+        if not apply:
+            current = plan()
+            if 'plan_sha256' in current:
+                current['apply_command'] = command + ' --apply --plan-sha256 ' + current['plan_sha256']
+                current['apply_on_server_host'] = bool(current['accepted_loss'])
+            return dict(current, applied=False)
+        self.archive_api.assert_writer()
+        with coordinator_lock(self.config):
+            recover_publications(self)
+            commit = engine.applied_removal(self.root, plan_sha256)
+            if commit:
+                return {'applied': True, 'already_applied': True, 'commit': commit, 'plan_sha256': plan_sha256}
+            current = plan()
+            if current.get('refused'):
+                first = current['refused'][0]
+                more = len(current['refused']) - 1
+                raise KelmoError(first['code'], first['message'] + (f' ({more} more refusals; run the preview '
+                                                                    'to read them all.)' if more else ''))
+            if current['plan_sha256'] != plan_sha256:
+                raise KelmoError('E_CONFLICT', 'The removal plan changed since its preview; run the preview again '
+                                              'and apply the plan_sha256 it prints.')
+            if not current['files'] and not current['pages']:
+                return dict(current, applied=False)
+            if remote and current['accepted_loss']:
+                raise KelmoError('E_ORIGIN', 'This plan accepts a loss (' + '; '.join(current['accepted_loss'])
+                                 + '), so it is applied on the server host only: ' + command
+                                 + ' --apply --plan-sha256 ' + plan_sha256)
+            from datetime import datetime, timezone
+            commit = engine.remove_pages(self.root, current,
+                                         removed_at=datetime.now(timezone.utc).isoformat(timespec='seconds'))
+        return dict(current, applied=True, commit=commit)
+
     def capture_source(self, source, origin, idempotency_key, *, compat=None):
         """Capture an unchanged typed source from an issued controller principal.
 

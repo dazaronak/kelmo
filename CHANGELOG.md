@@ -6,6 +6,40 @@ entry here.
 
 ## [Unreleased]
 
+### Added
+
+- `kelmo remove PAGE...` removes wiki files in one publication. No command removed a file before, and a
+  file deleted by hand made every read answer `E_GENERATION`, because a generation pins every path of
+  the knowledge tree. The command takes an unregistered file, or a registered page that holds no fact
+  and no narrative. A fact never leaves the registry, so a page that holds one is refused.
+- Without `--apply` the command previews: it runs the checks of the publication, lists every refusal at
+  once, and otherwise prints what is removed, the text that would be lost, the command that applies it
+  and a `plan_sha256`. `--apply --plan-sha256 PLAN_SHA256` publishes that plan and refuses when anything
+  the preview showed has changed. An apply sent twice answers as applied, with the same commit.
+- Two losses are accepted only by name, and both are off by default: `--accept-text-loss` for
+  hand-written text (an unregistered file, or the own text of a registered page) and
+  `--accept-dangling-links` for links from hand-written text of other files.
+- The path of a removed registered page stays reserved: no later page takes the name, and a note that
+  names it with `--target` is refused and told that the page was removed.
+- From a shared client any enrolled client may preview. A client with requester authority applies a plan
+  that accepts no loss; a plan that accepts a loss is applied on the server host. A removal is sent at
+  once or refused and never waits in the client outbox. Details are in `docs/NOTE-CONTRACT.md`.
+- `kelmo server enroll --replace` changes an enrolled client. Before, a second `server enroll` for the
+  same client was refused, and its repositories or requester authority could change only by editing the
+  server profile by hand. With `--replace` the enrollment becomes exactly the machine tag, repositories
+  and `--requester` flag of the command, and the command prints `before`, `after` and the list of
+  `changes`.
+
+### Fixed
+
+- A running server now drops a requester authority or a repository that the server profile no longer
+  grants a client at that client's next request. Before, a removed grant kept working until the server
+  restarted.
+- A project rename no longer reads a page it is moving away as a page with broken metadata. The link
+  check kept the old path as a valid link target and could report a short link in a fact as broken while
+  such a page was in the publication, and the hub size check and the HOT views read the old file from
+  disk.
+
 ## [0.3.3] - 2026-12-04
 
 ### Changed

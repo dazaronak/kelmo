@@ -426,6 +426,16 @@ def _utc(value, name):
     datetime.fromisoformat(value.replace('Z', '+00:00'))
 
 
+def removed_paths(registry):
+    """Paths of removed pages, each with its tombstone. A removed path is reserved for good: no page
+    opens there again and no note selects it."""
+    removed = (registry.get('compatibility') or {}).get('removed')
+    return removed if isinstance(removed, dict) else {}
+
+
+TOMBSTONE = {'page_id', 'project', 'removed_at', 'plan_sha256'}
+
+
 def _validate_v3(registry):
     """The registry: one authority, explicit owners, exact revisions."""
     required = {'version', 'authority_id', 'facts', 'notes', 'pages', 'actions', 'narratives',
@@ -437,6 +447,11 @@ def _validate_v3(registry):
         if not isinstance(registry[name], dict):
             raise ValueError('invalid ' + name + ' map')
     _validate_applications(registry)
+    removed = registry['compatibility'].get('removed', {})
+    if not isinstance(removed, dict) or any(
+            not isinstance(path, str) or not isinstance(stone, dict) or set(stone) != TOMBSTONE
+            or path in registry['pages'] for path, stone in removed.items()):
+        raise ValueError('invalid removed pages')
     facts, notes, entries = registry['facts'], registry['notes'], registry['pages']
     for identity, note in notes.items():
         if not re.fullmatch(r'[0-9a-f]{64}', identity) or not isinstance(note, dict) or set(note) != V3_NOTE:
@@ -1616,7 +1631,7 @@ def _create_page(registry, change, intent):
     file is absent is checked against the working tree by semantic_projection.
     """
     target, parent, page_id = change['target'], change['parent'], change['page_id']
-    if target in registry['pages'] or target in registry['redirects']:
+    if target in registry['pages'] or target in registry['redirects'] or target in removed_paths(registry):
         raise Conflict('page ' + target + ': a created page cannot reuse a registered target')
     if not valid_wiki_target(target) or pages.project_of(target) != intent.get('project'):
         raise OwnershipConflict('A created page stays inside the project of its editor request')
@@ -1670,7 +1685,7 @@ def registration_entry(wiki, registry, target, *, kind='topic', summary=''):
     from kelmo.store.graph.parser import parse_text
     if not isinstance(target, str) or not valid_wiki_target(target):
         raise KelmoError('E_INPUT', 'Name the page as its wiki path, for example projects/<project>/<page>.md.')
-    if target in registry['pages'] or target in registry['redirects']:
+    if target in registry['pages'] or target in registry['redirects'] or target in removed_paths(registry):
         raise KelmoError('E_INPUT', 'Page ' + target + ' is already registered; select it with --target.')
     if target in person_targets(registry):
         raise KelmoError('E_INPUT', 'Page ' + target + ' is a person page; it changes only through an attributable '
@@ -1708,7 +1723,7 @@ def apply_registration(registry, entries):
     """The only registry transform explicit registration makes: new legacy page entries, nothing else."""
     result = copy.deepcopy(registry)
     for target, entry in sorted(entries.items()):
-        if (target in result['pages'] or target in result['redirects']
+        if (target in result['pages'] or target in result['redirects'] or target in removed_paths(result)
                 or entry['page_id'] in identity_namespace(result)):
             raise Conflict('page ' + target + ': registration cannot reuse a registered target or page ID')
         if (entry['layout'] != 'legacy' or entry['links'] or entry['parent'] or entry['previous_revision'] is not None
@@ -1742,7 +1757,7 @@ def apply_project_map(registry, project, *, target=None):
     existing = registry['pages'].get(target)
     if existing and existing['layout'] == 'project-map' and existing['page_id'] == project:
         return copy.deepcopy(registry)
-    if target in registry['pages'] or target in registry['redirects']:
+    if target in registry['pages'] or target in registry['redirects'] or target in removed_paths(registry):
         raise Conflict('Project map target is already registered or redirected')
     if project in identity_namespace(registry):
         raise Conflict('Project identity is already in use')
@@ -1775,7 +1790,8 @@ def apply_project_rename(registry, old, new):
         if target == old_map:
             suffix = new + '.md'
         dest = new_prefix + suffix
-        if dest in registry['pages'] or dest in registry['redirects'] or dest in moves.values():
+        if (dest in registry['pages'] or dest in registry['redirects'] or dest in removed_paths(registry)
+                or dest in moves.values()):
             raise Conflict('Destination project path is already registered or redirected')
         moves[target] = dest
     result = copy.deepcopy(registry)
@@ -1900,9 +1916,21 @@ def apply_action_intent(registry, intent):
     return _stale_narratives(result)
 
 
-def _preserve_v3(previous, result, vault, action_operation, semantic_operation=None, registration=None, project_map=None):
-    if sum(value is not None for value in (action_operation, semantic_operation, registration, project_map)) > 1:
+def _preserve_v3(previous, result, vault, action_operation, semantic_operation=None, registration=None, project_map=None,
+                 page_ops=None):
+    if sum(value is not None for value in (action_operation, semantic_operation, registration, project_map,
+                                           page_ops)) > 1:
         raise OwnershipConflict('One publication carries one prepared journal intent')
+    if page_ops is not None:
+        # An unregistered file belongs to no registry record; an empty registered page leaves by the exact
+        # transform. Neither removes a fact or a narrative, so the guard's rules hold unchanged. The pages
+        # that show a feature change only by that transform, as in a project rename.
+        if result != apply_page_removals(previous, page_ops.get('pages', ()), page_ops.get('stamp')):
+            raise OwnershipConflict('Removal publication differs from its exact page transform')
+        subjects = {entry['page_id']: 'feature' for entry in previous['pages'].values()
+                    if entry['layout'] == 'feature'}
+        enrollment = {subject: _shown(result, subject, kind) for subject, kind in subjects.items()}
+        return ownership_guard(previous, result, enrollment=enrollment)
     if project_map is not None:
         expected = (apply_project_rename(previous, *project_map)[0] if isinstance(project_map, tuple)
                     else apply_project_map(previous, project_map))
@@ -1949,10 +1977,11 @@ def _preserve_v3(previous, result, vault, action_operation, semantic_operation=N
 
 
 def _preserve_metadata(previous, proposed, *, vault=None, action_operation=None, semantic_operation=None,
-                       registration=None, project_map=None):
+                       registration=None, project_map=None, page_ops=None):
     # The checks only read the proposed registry, and the commit path never changes it, so it is not copied:
     # one more copy of a large registry is the largest allocation of a publication.
-    return _preserve_v3(previous, proposed, vault, action_operation, semantic_operation, registration, project_map)
+    return _preserve_v3(previous, proposed, vault, action_operation, semantic_operation, registration, project_map,
+                        page_ops)
 
 
 def _projected_tree(repository, base, changes):
@@ -2128,6 +2157,9 @@ def _hot_sources(config, rendered):
     for target in dict.fromkeys(targets):
         path = config.wiki / target
         if path in sources:
+            if sources[path] is None:
+                raise KelmoError('E_HOT', 'Page ' + target + ' is selected for HOT in kelmo.toml; take it out of '
+                                          'the [hot] pages before removing or moving it.')
             continue
         if reader is None:
             reader = pages.KnowledgeReader(config)
@@ -2141,9 +2173,10 @@ def _hot_sources(config, rendered):
 
 def _commit_registry(vault, registry, title, wiki_root=None, *, _wiki_locked=False, _initialize=False,
                      _action_operation=None, _semantic_operation=None, _registration=None, _project_map=None,
-                     _force=False):
+                     _page_ops=None, _force=False, _dry=False):
     recover = _recover_transaction if _wiki_locked else recover_transaction
-    recover(vault)
+    if not _dry:  # a dry run writes nothing, a recovery included
+        recover(vault)
     config = Config.load(vault)
     binding = _binding(config)
     if (config.schema_version == 2 or config.wiki != vault / 'knowledge/wiki') and not _initialize:
@@ -2164,7 +2197,7 @@ def _commit_registry(vault, registry, title, wiki_root=None, *, _wiki_locked=Fal
         # The checks return the registry they were handed, validated above, or refuse it.
         registry = _preserve_metadata(previous, registry, vault=vault, action_operation=_action_operation,
                                       semantic_operation=_semantic_operation, registration=_registration,
-                                      project_map=_project_map)
+                                      project_map=_project_map, page_ops=_page_ops)
     # Under the test suite the caller's registry must leave the commit path unchanged, since it is not copied.
     unchanged = fingerprint(registry) if CHECK_VIEWS else None
     wiki_root = (Path(wiki_root) if wiki_root is not None else config.wiki).resolve()
@@ -2190,6 +2223,8 @@ def _commit_registry(vault, registry, title, wiki_root=None, *, _wiki_locked=Fal
             rendered[destination_path] = pages.render_v3_page(
                 destination, source_path.read_text(encoding='utf-8'), registry)
             rendered[source_path] = None
+    for target in (*(_page_ops or {}).get('files', ()), *(_page_ops or {}).get('pages', ())):
+        rendered[wiki_root / target] = None
     budget = policy.check(vault, rendered, wiki_root=wiki_root)
     if not budget['ok']:
         raise _budget_error(budget)
@@ -2316,6 +2351,8 @@ def _commit_registry(vault, registry, title, wiki_root=None, *, _wiki_locked=Fal
     if _binding(Config.load(vault)) != binding:
         raise Conflict('Storage binding changed before knowledge publication')
     transaction['binding'] = binding
+    if _dry:
+        return
     marker_text = encoded(transaction)
     _record_pending(vault, transaction_path(vault), marker_text)
     atomic_write(transaction_path(vault), marker_text)
@@ -2465,6 +2502,314 @@ def register_pages(vault, entries):
                          _wiki_locked=locked, _registration=entries)
         return True
     return _with_publication_lock(vault, register)
+
+
+CONTROL_FILES = ('_template.md', 'log.md')
+
+
+def _refuse_hot_selection(config, target):
+    """A page kelmo.toml selects for HOT stays until the selection is taken out: the views would lose it."""
+    selection = config.hot or {}
+    pinned = list(selection.get('pages', []))
+    for project in selection.get('projects', {}).values():
+        pinned.extend(project.get('pages', []))
+    if target in pinned:
+        raise KelmoError('E_INPUT', 'Page ' + target + ' is selected for HOT in kelmo.toml; take it out of the '
+                                   '[hot] pages first.')
+
+
+def removable_file(vault, registry, target, *, accept_text_loss=False):
+    """Refuse, with the repair, unless `target` is an unregistered wiki file a publication may remove.
+
+    Every path of the knowledge tree is pinned by the generation manifest, so a file leaves only inside a
+    publication that recomputes it. The file is a committed, regular Markdown file of the wiki that no
+    registry record names: a registered page, a fact's page and a HOT selection are refused here. All
+    of it is hand-written text, so the caller accepts that loss by name.
+    """
+    if not isinstance(target, str) or not valid_wiki_target(target):
+        raise KelmoError('E_INPUT', 'Name the file as its wiki path, for example projects/<project>/<page>.md.')
+    if target in CONTROL_FILES:
+        raise KelmoError('E_INPUT', 'File ' + target + ' is a control file of the wiki and stays.')
+    if target in registry['pages'] or target in registry['redirects']:
+        raise KelmoError('E_INPUT', 'Page ' + target + ' is a registered page; this removal takes unregistered '
+                                   'files only.')
+    if any(target in (fact['target'], fact.get('index_target')) for fact in registry['facts'].values()):
+        raise KelmoError('E_INPUT', 'File ' + target + ' is the page of a registered fact and stays.')
+    config = Config.load(vault)
+    root = config.wiki.resolve()
+    path = root / target
+    if (any(item.is_symlink() for item in (path, *path.parents)) or not path.resolve().is_relative_to(root)
+            or not path.is_file()):
+        raise KelmoError('E_NOT_FOUND', 'No wiki file exists at ' + target + '. Check the path; a file removed '
+                                       'earlier is not removed twice.')
+    _refuse_hot_selection(config, target)
+    repository = repository_root(root)  # an older vault keeps its wiki in a repository of its own
+    try:
+        git(repository, 'ls-files', '--error-unmatch', '--', path.relative_to(repository).as_posix())
+    except KelmoError as error:
+        if error.code != 'E_GIT':
+            raise
+        raise KelmoError('E_INPUT', 'File ' + target + ' was never committed, so no publication knows it; '
+                                   'delete it by hand, readers do not see it.') from error
+    if not accept_text_loss:
+        raise KelmoError('E_INPUT', 'File ' + target + ' is ' + str(path.stat().st_size) + ' bytes of '
+                                   'hand-written text; pass --accept-text-loss to remove it.')
+
+
+def _removal_refusal(registry, target, batch):
+    """Why a registered page cannot leave, or None. A page leaves only when nothing lives on it."""
+    entries = registry['pages']
+    entry = entries.get(target)
+    if entry is None:
+        return 'Page ' + str(target)[:120] + ' is not registered.'
+    identity = entry['page_id']
+    people = person_targets(registry)
+    if entry['layout'] == 'project-map' or target in people:
+        return 'Page ' + target + ' is a project map or a person page and stays.'
+    held = sorted((key, fact.get('status', '')) for key, fact in registry['facts'].items()
+                  if target in (fact['target'], fact.get('index_target')))
+    if held:
+        return ('Page ' + target + ' holds ' + str(len(held)) + ' facts ('
+                + ', '.join(key + ' ' + status for key, status in held[:5]) + ('; ...' if len(held) > 5 else '')
+                + '); a removal never drops a fact, so the page stays while a fact lives on it.')
+    if any(narrative['page_id'] == identity for narrative in registry['narratives'].values()):
+        return 'Page ' + target + ' holds a narrative and stays.'
+    if any(other['parent'] == target for name, other in entries.items() if name not in batch):
+        return 'Page ' + target + ' has child pages; remove or re-home them first.'
+    if any(action['subject_id'] == identity for action in registry['actions'].values()):
+        return 'Page ' + target + ' is the subject of an accepted action and stays.'
+    if any(identity in entries[name]['links'] for name in people if name in entries):
+        return 'Page ' + target + ' is linked from a person page, which changes only through a rule-change source.'
+    return None
+
+
+def apply_page_removals(registry, targets, stamp=None):
+    """The only registry transform a removal makes: empty registered pages leave, nothing else changes.
+
+    A page leaves only when no fact and no narrative lives on it, so no fact is ever removed. Its
+    entry is dropped and its identity leaves every other page's links. Its path is reserved for good
+    by a tombstone under `compatibility.removed`, which carries `stamp` (when, and by which reviewed
+    plan): no page opens there again and a note that selects it is refused. Where the project has a
+    map the path also redirects there, which is the reservation versions before the tombstone read.
+    """
+    targets = list(dict.fromkeys(targets))
+    if not targets:
+        return copy.deepcopy(registry)
+    entries = registry['pages']
+    for target in targets:
+        refusal = _removal_refusal(registry, target, targets)
+        if refusal:
+            raise KelmoError('E_INPUT', refusal)
+    stamp = stamp or {}
+    result = copy.deepcopy(registry)
+    removed = {entries[target]['page_id'] for target in targets}
+    heirs = {}
+    stones = dict(removed_paths(result))
+    for target in targets:
+        project = pages.project_of(target)
+        home = pages.project_entry(registry, project) if project else None
+        if home and home not in targets and entries[home]['layout'] == 'project-map':
+            heirs[entries[target]['page_id']] = entries[home]['page_id']
+        stones[target] = {'page_id': entries[target]['page_id'], 'project': project,
+                          'removed_at': stamp.get('removed_at'), 'plan_sha256': stamp.get('plan_sha256')}
+        del result['pages'][target]
+    result['compatibility']['removed'] = stones
+    for entry in result['pages'].values():
+        kept = [link for link in entry['links'] if link not in removed]
+        if kept != entry['links']:
+            entry['links'] = kept
+            entry['previous_revision'] = entry['revision']
+            entry['revision'] = entity_revision(entry)
+    for source, identity in list(result['redirects'].items()):
+        if identity in removed:
+            if identity in heirs:
+                result['redirects'][source] = heirs[identity]
+            else:
+                del result['redirects'][source]
+    for target in targets:
+        identity = entries[target]['page_id']
+        if identity in heirs:
+            result['redirects'][target] = heirs[identity]
+    validate_registry(result)
+    return result
+
+
+def removable_page(vault, registry, target, *, accept_text_loss=False):
+    """Refuse a registered page that is selected for HOT, or whose own hand-written text would be lost
+    unless the caller accepts that loss."""
+    config = Config.load(vault)
+    _refuse_hot_selection(config, target)
+    path = config.wiki / target
+    if not path.is_file():
+        return
+    text = pages.unmanaged_text(path.read_bytes().decode('utf-8'))
+    if text and not accept_text_loss:
+        raise KelmoError('E_INPUT', 'Page ' + target + ' holds ' + str(len(text.encode('utf-8')))
+                         + ' bytes of hand-written text; pass --accept-text-loss to remove it with the page.')
+
+
+TEXT_PREVIEW = 2000
+REMOVAL_TRAILER = 'Kelmo-Removal-Plan: '
+
+
+def _removal_title(plan, plan_sha256):
+    names = plan['files'] + plan['pages']
+    lines = ['chore(knowledge): Remove ' + names[0] if len(names) == 1
+             else f'chore(knowledge): Remove {len(names)} pages', '']
+    for target in names:
+        item = plan['items'][target]
+        lines.append(f"Removed {item['kind']} {target} ({item['text_bytes']} bytes of hand-written text)")
+    lines.extend(f'Left dangling: {source}:{line} -> {link}' for source, line, link in plan['dangling_links'])
+    lines.extend(['', REMOVAL_TRAILER + plan_sha256])
+    return '\n'.join(lines)
+
+
+def applied_removal(vault, plan_sha256):
+    """The knowledge commit that published this reviewed plan, or None. A retry after a lost answer
+    finds its own publication here, so it answers as done instead of failing on files already gone."""
+    config = Config.load(Path(vault).resolve())
+    # A plan of unregistered files only changes no registry, so in a vault whose wiki is a repository of
+    # its own the commit is there and nowhere else.
+    for repository in dict.fromkeys((config.knowledge_git_root, repository_root(config.wiki.resolve()))):
+        found = git(repository, 'log', '-1', '--format=%H', '--fixed-strings', '--grep',
+                    REMOVAL_TRAILER + plan_sha256).strip()
+        if found:
+            return found
+    return None
+
+
+def removal_plan(vault, targets, *, waiting=(), accept_dangling_links=False, accept_text_loss=False):
+    """What one removal would publish, with every refusal that stops it; nothing is written.
+
+    `plan_sha256` is the review identity an apply must repeat. It covers every named file's bytes,
+    every named page's identity and revision, the links from hand-written text the removal leaves
+    dangling, the pages that lose a link, and both accepted losses, so what is applied is what was
+    read. A plan with a refusal carries `refused` and no hash. The checks are the ones the
+    publication runs, up to the write: a plan with a hash is one the apply publishes unless the
+    store changes first. `waiting` names, per waiting note, the pages it selected.
+    """
+    vault = Path(vault).resolve()
+    config = Config.load(vault)
+    wiki = config.wiki
+    registry = load_registry(vault)
+    stones = removed_paths(registry)
+    files, registered, gone, refused = [], [], [], []
+
+    def refuse(target, error):
+        refused.append({'target': target, 'code': getattr(error, 'code', 'E_INPUT'), 'message': str(error)})
+
+    batch = [target for target in dict.fromkeys(targets) if isinstance(target, str) and target in registry['pages']]
+    for target in dict.fromkeys(targets):
+        if target in batch:
+            refusal = _removal_refusal(registry, target, batch)
+            try:
+                if refusal:
+                    raise KelmoError('E_INPUT', refusal)
+                removable_page(vault, registry, target, accept_text_loss=accept_text_loss)
+                registered.append(target)
+            except KelmoError as error:
+                refuse(target, error)
+        elif isinstance(target, str) and target in stones and not os.path.lexists(wiki / target):
+            gone.append(target)
+        else:
+            try:
+                removable_file(vault, registry, target, accept_text_loss=accept_text_loss)
+                files.append(target)
+            except KelmoError as error:
+                refuse(target, error)
+    for operation, selected in sorted(waiting):
+        for target in sorted(set(selected).intersection(registered)):
+            refuse(target, KelmoError('E_CONFLICT', 'A waiting note selects page ' + target
+                                      + '; remove it after that note is published.'))
+    names = files + registered
+    found = links.inbound(wiki, names, registry) if names else {'managed': [], 'hand_written': []}
+    for source, line, link in found['managed']:
+        refuse(None, KelmoError('E_INPUT', f'A registered fact links to a page of this removal ({source}:{line} '
+                                           f'-> {link}); change that fact through a note first.'))
+    if found['hand_written'] and not accept_dangling_links:
+        for source, line, link in found['hand_written']:
+            refuse(None, KelmoError('E_INPUT', f'Hand-written text links to a page of this removal ({source}:'
+                                               f'{line} -> {link}); pass --accept-dangling-links to remove '
+                                               'anyway.'))
+    dangling = [list(row) for row in found['hand_written']]
+    base = {'files': files, 'pages': registered, 'already_removed': gone, 'dangling_links': dangling}
+    if refused:
+        return dict(base, refused=refused)
+    items, result, loses_link = {}, registry, []
+    if names:
+        result = apply_page_removals(registry, registered)
+        loses_link = sorted(target for target, entry in result['pages'].items()
+                            if entry['links'] != registry['pages'][target]['links'])
+        for target in names:
+            raw = (wiki / target).read_bytes() if (wiki / target).is_file() else b''
+            text = raw.decode('utf-8', 'replace')
+            lost = pages.unmanaged_text(text) if target in registered else text
+            item = {'kind': 'page' if target in registered else 'file', 'bytes': len(raw),
+                    'sha256': hashlib.sha256(raw).hexdigest(), 'text_bytes': len(lost.encode('utf-8'))}
+            if target in registered:
+                entry = registry['pages'][target]
+                item.update(page_id=entry['page_id'], revision=entry['revision'],
+                            redirect=result['redirects'].get(target))
+            items[target] = item
+    review = digest(encoded({'items': items, 'accept_dangling_links': bool(accept_dangling_links),
+                             'accept_text_loss': bool(accept_text_loss), 'dangling_links': dangling,
+                             'already_removed': sorted(gone), 'loses_link': loses_link}))
+    plan = dict(base, items=items, loses_link=loses_link, plan_sha256=review)
+    if names:
+        # The publication's own checks, up to the write: page budgets, links, uncommitted knowledge.
+        try:
+            overlays = {(wiki / target).resolve(): None for target in names}
+            before = policy.check(vault, wiki_root=wiki)['scope']['hot_imports_unresolved']
+            after = policy.check(vault, overlays, wiki_root=wiki)['scope']['hot_imports_unresolved']
+            lost = sorted(set(after) - set(before))
+            if lost:
+                raise KelmoError('E_INPUT', 'An instruction file imports a page of this removal ('
+                                 + ', '.join(lost[:5]) + '); remove that import first.')
+            require_clean_baseline(vault, registry)
+            stamped = apply_page_removals(registry, registered, {'removed_at': '', 'plan_sha256': review})
+            _commit_registry(vault, stamped, _removal_title(plan, review), wiki,
+                             _page_ops={'files': files, 'pages': registered,
+                                        'stamp': {'removed_at': '', 'plan_sha256': review}},
+                             _force=True, _dry=True)
+        except (KelmoError, ValueError, WikiProblem) as error:
+            return dict(base, refused=[{'target': None, 'code': getattr(error, 'code', 'E_CONFLICT'),
+                                        'message': str(error)}])
+    accepted = ([f'{len(files)} unregistered files'] if files else [])
+    text_lost = sum(items[target]['text_bytes'] for target in registered)
+    if text_lost:
+        accepted.append(f'{text_lost} bytes of hand-written text on registered pages')
+    if dangling:
+        accepted.append(f'{len(dangling)} links left dangling')
+    plan['accepted_loss'] = accepted
+    if accept_text_loss:
+        plan['text'] = {target: ((wiki / target).read_bytes().decode('utf-8', 'replace') if target in files
+                                 else pages.unmanaged_text((wiki / target).read_bytes().decode('utf-8', 'replace'))
+                                 )[:TEXT_PREVIEW] for target in names if items[target]['text_bytes']}
+    return plan
+
+
+def remove_pages(vault, plan, *, removed_at):
+    """Publish a reviewed removal plan; returns the knowledge commit.
+
+    The caller holds the worker lock, has finished every prepared intent and has just computed `plan`
+    under that lock. One publication removes every named file and writes the generation that describes
+    the tree without them. An unregistered file changes no registry record; a registered page leaves by
+    `apply_page_removals`. The commit names what was removed and what loss was accepted, and carries the
+    plan hash, which is how a repeated apply recognises its own publication.
+    """
+    vault = Path(vault).resolve()
+    stamp = {'removed_at': removed_at, 'plan_sha256': plan['plan_sha256']}
+
+    def remove(locked):
+        (_recover_transaction if locked else recover_transaction)(vault)
+        registry = load_registry(vault)
+        config = Config.load(vault)
+        result = apply_page_removals(registry, plan['pages'], stamp)
+        require_clean_baseline(vault, registry)
+        _commit_registry(vault, result, _removal_title(plan, plan['plan_sha256']), config.wiki, _wiki_locked=locked,
+                         _page_ops={'files': plan['files'], 'pages': plan['pages'], 'stamp': stamp}, _force=True)
+        return git(config.knowledge_git_root, 'rev-parse', 'HEAD').strip()
+    return _with_publication_lock(vault, remove)
 
 
 def publish_project_map(vault, project):

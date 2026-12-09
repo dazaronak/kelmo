@@ -1696,6 +1696,17 @@ class SharedClient:
         refused.channel = channel  # SharedClient.call drops this channel, and only this one, before a resend
         raise refused
 
+    def write_through(self, op, args, key):
+        """A write that is sent now or refused: it never waits in the outbox. Whatever is already queued
+        is delivered first, so this write cannot overtake an earlier one. With no connection nothing
+        is sent and the transport error is reported; a lost answer is settled by sending again."""
+        with self._lock:
+            self.flush()
+            ok, value = self._send(self._connect(), op, args, key)
+        if ok:
+            return value
+        raise KelmoError(value['code'], value['message'])
+
     def submit(self, op, args, key):
         """Persist first, then deliver everything queued in order; report this entry's state."""
         # The frame this entry will be sent as, checked before it is queued: an entry that can never fit
@@ -2336,6 +2347,21 @@ class ClientService:
         return self.client.submit('register', args,
                                   _caller_key(idempotency_key, self.client) or digest(canonical(['register', args])))
 
+    def remove_pages(self, targets, *, apply=False, plan_sha256=None, accept_dangling_links=False,
+                     accept_text_loss=False, idempotency_key=None):
+        args = {'targets': list(targets), 'accept_dangling_links': accept_dangling_links,
+                'accept_text_loss': accept_text_loss}
+        if not apply and plan_sha256 is None:
+            return self.client.call('remove_preview', args)
+        if not apply or plan_sha256 is None:
+            raise KelmoError('E_INPUT', 'Apply a removal with both --apply and --plan-sha256 PLAN_SHA256, the '
+                                       'value its preview printed; without them the command only previews.')
+        args['plan_sha256'] = plan_sha256
+        # Sent now or not at all: a removal never waits in the outbox to run hours later. The server
+        # recognises a plan it already published, so a retry needs no stable key of its own.
+        return self.client.write_through('remove', args,
+                                         _caller_key(idempotency_key, self.client) or uuid.uuid4().hex)
+
     def page_index(self, projects=None):
         return self.client.call('pages', {'projects': projects})
 
@@ -2621,6 +2647,11 @@ def dispatch(root, args, read_source, client=None):
         if command == 'register':
             return service.register(args.targets, kind=args.kind, summary=args.summary, apply=args.apply,
                                     idempotency_key=args.idempotency_key)
+        if command == 'remove':
+            return service.remove_pages(args.targets, apply=args.apply, plan_sha256=args.plan_sha256,
+                                        accept_dangling_links=args.accept_dangling_links,
+                                        accept_text_loss=args.accept_text_loss,
+                                        idempotency_key=args.idempotency_key)
         if command == 'pages':
             return service.page_index(args.projects)
         if command == 'page':

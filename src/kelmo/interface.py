@@ -179,6 +179,8 @@ def build_parser(version):
             action.add_argument('--repository-id', action='append', default=[])
             action.add_argument('--requester', action='store_true',
                                 help='Explicitly grant requester-attestation authority to this client')
+            action.add_argument('--replace', action='store_true',
+                                help='Replace the enrollment of an already enrolled client with exactly this one')
         if name == 'repository':
             action.add_argument('--repository-id', required=True)
             action.add_argument('--root', type=Path, required=True)
@@ -468,6 +470,18 @@ def build_parser(version):
     register.add_argument('--summary', default='', help='One-line page summary (at most 200 characters)')
     register.add_argument('--apply', action='store_true', help='Publish; without it only the entries are shown')
     register.add_argument('--idempotency-key', help='Shared clients: reuse this key when retrying the same request')
+    remove = command('remove', 'Remove unregistered wiki files and empty registered pages; facts never leave.')
+    remove.add_argument('targets', nargs='+', metavar='PAGE', help='Wiki path, e.g. projects/demo/old-notes.md')
+    remove.add_argument('--accept-dangling-links', action='store_true',
+                        help='Accept that hand-written text of other files keeps links to a removed page')
+    remove.add_argument('--accept-text-loss', action='store_true',
+                        help='Accept the loss of hand-written text: an unregistered file, or the own text of '
+                             'a registered page')
+    remove.add_argument('--apply', action='store_true',
+                        help='Publish the reviewed plan; needs --plan-sha256. Without it only the plan is shown')
+    remove.add_argument('--plan-sha256', dest='plan_sha256', metavar='PLAN_SHA256',
+                        help='The plan_sha256 the preview printed for exactly these pages and flags')
+    remove.add_argument('--idempotency-key', help='Shared clients: reuse this key when retrying the same request')
     command('status', 'Show achieved stages and pending operations.')
     command('doctor', 'Check local archive and wiki consistency; not deployment parity.')
     trace = command('trace', 'Show the stage history of one operation.')

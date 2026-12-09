@@ -56,34 +56,65 @@ def initialize(root, path, *, apply=False):
                 writer=value["writer"], authority_id=config.vault_id)
 
 
-def enroll(root, path, client_id, machine_tag, *, repository_ids=(), requester=False, apply=False):
+def _enrolled(value, entry, replace):
+    """Put one client enrollment into the profile value; returns (changed, the enrollment it replaced).
+
+    A new client is added. The same enrollment again changes nothing. A different enrollment of an
+    enrolled client is refused unless the caller asks to replace it, and then the whole row is replaced.
+    """
+    rows = value["clients"]
+    index = next((number for number, row in enumerate(rows) if row["client_id"] == entry["client_id"]), None)
+    current = None if index is None else rows[index]
+    if current == entry:
+        return False, None
+    if current is not None and not replace:
+        raise KelmoError("E_CONFLICT", "This client already has a different enrollment; pass --replace to "
+                                       "change its machine tag, repositories and requester authority to "
+                                       "exactly the ones given.")
+    if current is None:
+        rows.append(entry)
+    else:
+        rows[index] = entry
+    value['enrollment_revision'] = value.get('enrollment_revision', 0) + 1
+    return True, current
+
+
+def _replacement(before, after):
+    """What replacing an enrollment changes, spelled out: a dropped authority must not pass unread."""
+    if before is None:
+        return {}
+    changes = []
+    if before['machine_tag'] != after['machine_tag']:
+        changes.append('machine_tag: ' + before['machine_tag'] + ' -> ' + after['machine_tag'])
+    if before['requester'] != after['requester']:
+        changes.append('requester: ' + str(before['requester']).lower() + ' -> ' + str(after['requester']).lower())
+    changes.extend('repository removed: ' + name for name in before['repository_ids']
+                   if name not in after['repository_ids'])
+    changes.extend('repository added: ' + name for name in after['repository_ids']
+                   if name not in before['repository_ids'])
+    return {'replaced': before, 'before': before, 'after': after, 'changes': changes,
+            'authority': 'A running server drops a removed authority at the next request of this client; an '
+                         'added one takes effect after the server restarts.'}
+
+
+def enroll(root, path, client_id, machine_tag, *, repository_ids=(), requester=False, replace=False, apply=False):
     config, path, prior, value = profile(root, path)
     entry = {"client_id": client_id, "machine_tag": machine_tag,
              "repository_ids": list(repository_ids), "requester": requester}
-    current = next((row for row in value["clients"] if row["client_id"] == client_id), None)
-    if current is not None and current != entry:
-        raise KelmoError("E_CONFLICT", "This client already has a different enrollment.")
-    if current is None:
-        value["clients"].append(entry)
-        value['enrollment_revision'] = value.get('enrollment_revision', 0) + 1
+    changed, replaced = _enrolled(value, entry, replace)
     ServerProfile.from_dict(value)
-    changed = current is None
     if not apply:
-        return dict(changed=changed, applied=False, client_id=client_id,
-                    enrollment_revision=value.get('enrollment_revision', 0), restart_required=changed)
+        return dict(_replacement(replaced, entry), changed=changed, applied=False,
+                    client_id=client_id, enrollment_revision=value.get('enrollment_revision', 0),
+                    restart_required=changed)
     with coordinator_lock(config):
         _, path, prior, value = profile(root, path)
-        current = next((row for row in value['clients'] if row['client_id'] == client_id), None)
-        if current is not None and current != entry:
-            raise KelmoError('E_CONFLICT', 'This client already has a different enrollment.')
-        changed = current is None
-        if changed:
-            value['clients'].append(entry)
-            value['enrollment_revision'] = value.get('enrollment_revision', 0) + 1
+        changed, replaced = _enrolled(value, entry, replace)
         ServerProfile.from_dict(value)
         result = write(path, encoded(value), expected_prior=prior) if changed else {}
-    return dict(result, changed=changed, applied=changed, client_id=client_id,
-                enrollment_revision=value.get('enrollment_revision', 0), restart_required=changed)
+    return dict(result, **_replacement(replaced, entry), changed=changed, applied=changed,
+                client_id=client_id, enrollment_revision=value.get('enrollment_revision', 0),
+                restart_required=changed)
 
 
 def enroll_repository(root, path, repository_id, repository_root, remote, *, project=None, apply=False):

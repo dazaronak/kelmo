@@ -34,7 +34,7 @@ READS = frozenset({
     'archive_record', 'show', 'doctor', 'list', 'search', 'compat_metadata',
 })
 WRITES = frozenset({
-    'capture', 'create', 'register', 'reconcile', 'capture_source', 'propose_archived_note', 'run', 'retry', 'forget',
+    'capture', 'create', 'register', 'remove_pages', 'reconcile', 'capture_source', 'propose_archived_note', 'run', 'retry', 'forget',
     'graph_rebuild', 'apply_action',
 })
 SHARED_ATTRIBUTES = frozenset({'root', 'config', 'bindings', 'context_bindings'})
@@ -286,6 +286,8 @@ class StateCore:
             with self._sessions_lock:
                 self._sessions.pop(origin.client_id, None)
             raise KelmoError('E_ORIGIN', 'The calling client is not enrolled.') from error
+        if current is not self.profile:
+            self.profile.bindings.narrow(origin.client_id, current.bindings)
         with self._sessions_lock:
             session = self._sessions.get(origin.client_id)
             if session is None:

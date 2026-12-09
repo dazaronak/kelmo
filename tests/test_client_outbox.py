@@ -173,6 +173,31 @@ def test_refusal_is_settled_once_and_order_is_kept(shared):
     assert error.value.code == 'E_INPUT'
 
 
+def test_a_removal_is_sent_at_once_or_not_at_all(shared):
+    from kelmo.client import ClientService
+    from kelmo.errors import KelmoError
+    client = shared.client()
+    service = ClientService(client)
+    body = {'apply': True, 'plan_sha256': '0' * 64}
+    # Offline, a removal is refused and nothing waits to run when the server is back.
+    shared.hub.online = False
+    with pytest.raises(KelmoError):
+        service.remove_pages(['projects/app/never-there.md'], **body)
+    assert client.outbox.pending() == []
+    shared.hub.online = True
+    assert client.flush()['delivered'] == 0
+    # Online, the preview is a read and the write is answered by the server, again with nothing queued.
+    preview = service.remove_pages(['projects/app/never-there.md'])
+    assert preview['applied'] is False and preview['refused'][0]['code'] == 'E_NOT_FOUND'
+    with pytest.raises(KelmoError) as refused:
+        service.remove_pages(['projects/app/never-there.md'], **body)
+    assert refused.value.code in ('E_ORIGIN', 'E_NOT_FOUND') and client.outbox.pending() == []
+    # The word without the hash, or the hash without the word, never leaves the client.
+    for half in ({'apply': True}, {'plan_sha256': '0' * 64}):
+        with pytest.raises(KelmoError, match='both --apply and --plan-sha256'):
+            service.remove_pages(['projects/app/never-there.md'], **half)
+
+
 def _transcript(lines, partial=b''):
     return b''.join(json.dumps(line).encode() + b'\n' for line in lines) + partial
 
