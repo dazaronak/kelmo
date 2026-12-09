@@ -932,17 +932,27 @@ def test_a_write_that_cannot_fit_one_frame_is_refused_before_it_is_queued(shared
 
 def test_session_start_keeps_time_for_the_cache_when_the_flush_lock_is_held(shared, monkeypatch):
     import fcntl
+    import time
     from kelmo import client as module
     client = shared.client()
     client.context(str(shared.app))
     monkeypatch.setattr(module, 'START_DEADLINE_SECONDS', 1.5)
     now = [100.0]
 
-    def advance(seconds):
-        now[0] += seconds
+    class Clock:
+        """The client module's own clock: any other thread of the process keeps the real one, so its sleeps
+        cannot spend this deadline."""
 
-    monkeypatch.setattr(module.time, 'monotonic', lambda: now[0])
-    monkeypatch.setattr(module.time, 'sleep', advance)
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return now[0]
+
+        def sleep(self, seconds):
+            now[0] += seconds
+
+    monkeypatch.setattr(module, 'time', Clock())
     with (client.profile.state / 'flush.lock').open('a') as other:
         fcntl.flock(other, fcntl.LOCK_EX)
         started = now[0]
