@@ -106,6 +106,25 @@ def _busy(message):
     return error
 
 
+def _wiki_paths(names):
+    """Wiki paths as a command names them: no leading slash, `.md` implied."""
+    paths = [name.strip().lstrip('/') for name in names]
+    return [path if path.endswith('.md') else path + '.md' for path in paths]
+
+
+def _check_plan_hash(plan_sha256):
+    if plan_sha256 is not None and (not isinstance(plan_sha256, str)
+                                    or not re.fullmatch(r'[0-9a-f]{64}', plan_sha256)):
+        raise KelmoError('E_INPUT', 'A plan_sha256 is the 64-character value the preview printed.')
+
+
+def _refuse(refused):
+    """Raise the first refusal of a page plan and say how many more its preview lists."""
+    first, more = refused[0], len(refused) - 1
+    raise KelmoError(first['code'], first['message'] + (f' ({more} more refusals; run the preview '
+                                                        'to read them all.)' if more else ''))
+
+
 class Service:
     @staticmethod
     def initialize(root, label, wiki_root=None, *, git_identity=None, project=None):
@@ -445,6 +464,27 @@ class Service:
         return {'applied': published, 'registered': sorted(entries), 'already_registered': already,
                 'entries': entries}
 
+    def _waiting_targets(self):
+        """The pages each note that still waits for the editor selected: a page plan refuses them."""
+        from . import creation
+        return [(operation['id'], request.get('selected', []))
+                for operation, request in creation.pending_operations(self, include_unarchived=True)]
+
+    def _reviewed_plan(self, plan, plan_sha256, trailer, what):
+        """(plan, None) when the plan computed now is the reviewed one, else (None, answer) when that plan
+        was published before, else the refusal. The plan is asked first: a state it fits again (a page
+        moved back, a file put back) is published again, whatever an older commit says."""
+        current = plan()
+        if not current.get('refused') and current['plan_sha256'] == plan_sha256:
+            return current, None
+        commit = engine.applied_plan(self.root, trailer, plan_sha256)
+        if commit:
+            return None, {'applied': True, 'already_applied': True, 'commit': commit, 'plan_sha256': plan_sha256}
+        if current.get('refused'):
+            _refuse(current['refused'])
+        raise KelmoError('E_CONFLICT', 'The ' + what + ' plan changed since its preview; run the preview again '
+                                      'and apply the plan_sha256 it prints.')
+
     def remove_pages(self, targets, *, apply=False, plan_sha256=None, accept_dangling_links=False,
                      accept_text_loss=False, remote=False):
         """Remove unregistered wiki files and empty registered pages in one publication, without a model.
@@ -456,30 +496,22 @@ class Service:
         answers as applied, with its commit, so a retry after a lost answer changes nothing. `remote`
         marks a request from another machine: it applies only a plan that accepts no loss.
         """
-        from . import creation
         from .publication import coordinator_lock, recover_publications
         if (not isinstance(targets, (list, tuple)) or not targets or len(targets) > 100
                 or not all(isinstance(target, str) and target.strip() for target in targets)
                 or type(accept_dangling_links) is not bool or type(accept_text_loss) is not bool
                 or type(apply) is not bool):
             raise KelmoError('E_INPUT', 'Remove 1-100 wiki paths.')
-        if plan_sha256 is not None and (not isinstance(plan_sha256, str)
-                                        or not re.fullmatch(r'[0-9a-f]{64}', plan_sha256)):
-            raise KelmoError('E_INPUT', 'A plan_sha256 is the 64-character value the preview printed.')
+        _check_plan_hash(plan_sha256)
         if apply != (plan_sha256 is not None):
             raise KelmoError('E_INPUT', 'Apply a removal with both --apply and --plan-sha256 PLAN_SHA256, the '
                                        'value its preview printed; without them the command only previews.')
-        names = []
-        for target in targets:
-            name = target.strip().lstrip('/')
-            names.append(name if name.endswith('.md') else name + '.md')
+        names = _wiki_paths(targets)
         command = ' '.join(['kelmo remove', *names, *(['--accept-dangling-links'] if accept_dangling_links else []),
                             *(['--accept-text-loss'] if accept_text_loss else [])])
 
         def plan():
-            waiting = [(operation['id'], request.get('selected', []))
-                       for operation, request in creation.pending_operations(self, include_unarchived=True)]
-            return engine.removal_plan(self.root, names, waiting=waiting,
+            return engine.removal_plan(self.root, names, waiting=self._waiting_targets(),
                                        accept_dangling_links=accept_dangling_links,
                                        accept_text_loss=accept_text_loss)
 
@@ -492,18 +524,9 @@ class Service:
         self.archive_api.assert_writer()
         with coordinator_lock(self.config):
             recover_publications(self)
-            commit = engine.applied_removal(self.root, plan_sha256)
-            if commit:
-                return {'applied': True, 'already_applied': True, 'commit': commit, 'plan_sha256': plan_sha256}
-            current = plan()
-            if current.get('refused'):
-                first = current['refused'][0]
-                more = len(current['refused']) - 1
-                raise KelmoError(first['code'], first['message'] + (f' ({more} more refusals; run the preview '
-                                                                    'to read them all.)' if more else ''))
-            if current['plan_sha256'] != plan_sha256:
-                raise KelmoError('E_CONFLICT', 'The removal plan changed since its preview; run the preview again '
-                                              'and apply the plan_sha256 it prints.')
+            current, done = self._reviewed_plan(plan, plan_sha256, engine.REMOVAL_TRAILER, 'removal')
+            if done:
+                return done
             if not current['files'] and not current['pages']:
                 return dict(current, applied=False)
             if remote and current['accepted_loss']:
@@ -514,6 +537,132 @@ class Service:
             commit = engine.remove_pages(self.root, current,
                                          removed_at=datetime.now(timezone.utc).isoformat(timespec='seconds'))
         return dict(current, applied=True, commit=commit)
+
+    def move_pages(self, sources, project, *, apply=False, plan_sha256=None):
+        """Move registered pages into another project in one publication, without a model.
+
+        Without `apply` this only reports the plan: where each page goes and its `plan_sha256`, or every
+        refusal that stops it. With `apply` and that hash the plan is computed again under the worker lock
+        and published only when it is still the reviewed one. A page moves whole and its old path
+        redirects to it, so nothing is lost and any requester may apply the plan. A plan this vault
+        already published answers as applied, with its commit.
+        """
+        from .publication import coordinator_lock, recover_publications
+        if (not isinstance(sources, (list, tuple)) or not sources or len(sources) > 100
+                or not all(isinstance(source, str) and source.strip() for source in sources)
+                or not isinstance(project, str) or type(apply) is not bool):
+            raise KelmoError('E_INPUT', 'Move 1-100 wiki pages into one project.')
+        _check_plan_hash(plan_sha256)
+        if apply != (plan_sha256 is not None):
+            raise KelmoError('E_INPUT', 'Apply a move with both --apply and --plan-sha256 PLAN_SHA256, the '
+                                       'value its preview printed; without them the command only previews.')
+        names = _wiki_paths(sources)
+
+        def plan():
+            return engine.move_plan(self.root, names, project, waiting=self._waiting_targets())
+
+        if not apply:
+            current = plan()
+            if 'plan_sha256' in current:
+                current['apply_command'] = ' '.join(['kelmo move', *names, '--to-project', project, '--apply',
+                                                     '--plan-sha256', current['plan_sha256']])
+            return dict(current, applied=False)
+        self.archive_api.assert_writer()
+        with coordinator_lock(self.config):
+            recover_publications(self)
+            current, done = self._reviewed_plan(plan, plan_sha256, engine.MOVE_TRAILER, 'move')
+            if done:
+                return done
+            commit = engine.move_pages(self.root, current)
+        return dict(current, applied=True, commit=commit)
+
+    def merge_pages(self, sources, into, *, merge_file=None, apply=False, plan_sha256=None, accept_text_loss=False,
+                    accept_dangling_links=False, remote=False):
+        """Merge pages of one project into one page; the session that calls it writes the merged text.
+
+        Without `merge_file` the plan lists every fact the merge must account for. With it the plan also
+        carries the fact changes the file declares and a `plan_sha256` over pages, facts and file. With
+        `apply` and that hash: the file becomes an archived note (the evidence of every fact it rewrote and
+        the home of its attestation), its changes are published through the declared path with no model,
+        and the emptied sources then leave into the kept page. Each step is idempotent, so a retry after a
+        crash or a lost answer finishes the merge and answers with its commit. `remote` marks a request
+        from another machine: it applies only a plan that accepts no loss.
+        """
+        from .publication import StateCoordinator, coordinator_lock, recover_publications
+        if (not isinstance(sources, (list, tuple)) or not sources or len(sources) > 20
+                or not all(isinstance(source, str) and source.strip() for source in sources)
+                or not isinstance(into, str) or not into.strip()
+                or type(accept_text_loss) is not bool or type(accept_dangling_links) is not bool
+                or type(apply) is not bool):
+            raise KelmoError('E_INPUT', 'Merge 1-20 wiki pages into one page.')
+        _check_plan_hash(plan_sha256)
+        if apply and (plan_sha256 is None or merge_file is None):
+            raise KelmoError('E_INPUT', 'Apply a merge with --file, --apply and --plan-sha256 PLAN_SHA256, the value '
+                                       'its preview of that file printed.')
+        if not apply and plan_sha256 is not None:
+            raise KelmoError('E_INPUT', 'A plan_sha256 is applied with --apply; without it the command only previews.')
+        names, (into,) = _wiki_paths(sources), _wiki_paths([into])
+
+        def plan():
+            return engine.merge_plan(self.root, names, into, merge_file=merge_file,
+                                     waiting=self._waiting_targets(), accept_text_loss=accept_text_loss,
+                                     accept_dangling_links=accept_dangling_links)
+
+        if not apply:
+            current = plan()
+            current.pop('prepared', None)
+            if 'plan_sha256' in current and merge_file is not None:
+                current['apply_command'] = ' '.join(
+                    ['kelmo merge', *names, '--into', into, '--file', 'MERGE_FILE',
+                     *(['--accept-text-loss'] if accept_text_loss else []),
+                     *(['--accept-dangling-links'] if accept_dangling_links else []), '--apply', '--plan-sha256',
+                     current['plan_sha256']])
+                current['apply_on_server_host'] = bool(current['accepted_loss'])
+            return dict(current, applied=False)
+        self.archive_api.assert_writer()
+        commit = engine.applied_plan(self.root, engine.MERGE_TRAILER, plan_sha256)
+        if commit:
+            return {'applied': True, 'already_applied': True, 'commit': commit, 'plan_sha256': plan_sha256}
+        # The request is named by the plan and by what the caller asks to merge, so a retry that finds the
+        # facts already moved is the same request, never the same hash with other pages.
+        key = 'merge-' + engine.digest(engine.encoded([plan_sha256, names, into, accept_text_loss,
+                                                       accept_dangling_links]))
+        prior = self.journal.conn.execute('SELECT id FROM operations WHERE request_key=?',
+                                          (self.capture_request_key(key),)).fetchone()
+        application = 'merge:' + key
+        finished = False
+        if prior is not None:
+            row = self.journal.action_request(StateCoordinator._request_key(
+                'semantic', self._operation_origin(prior['id']), application))
+            finished = row is not None and row['state'] == 'finished'
+        current = None
+        if not finished:
+            current = plan()
+            if current.get('refused'):
+                _refuse(current['refused'])
+            if current['plan_sha256'] != plan_sha256:
+                raise KelmoError('E_CONFLICT', 'The merge plan changed since its preview; run the preview again '
+                                              'with the merge file and apply the plan_sha256 it prints.')
+            if remote and current['accepted_loss']:
+                raise KelmoError('E_ORIGIN', 'This merge accepts a loss (' + '; '.join(current['accepted_loss'])
+                                 + '), so it is applied on the server host only.')
+            note = engine.merge_note(names, into, plan_sha256, merge_file, current['prepared'])
+            operation = self.capture(note, 'merge-' + plan_sha256[:12] + '.md', role='lead', intent='archive',
+                                     idempotency_key=key)
+            if operation['durable_stage'] != 'archived':
+                operation = self.run(operation['id'])
+            if operation['durable_stage'] != 'archived' or not operation['archive_id']:
+                raise KelmoError('E_ARCHIVE', 'The merge note could not be archived; nothing was published.')
+            published = self.propose_archived_note(operation['id'], current['prepared']['changes'],
+                                                   current['prepared']['checks'], application)
+            if not published['applied'] and not published['replayed']:
+                raise KelmoError('E_PROPOSAL', 'The merged facts were not published; nothing else changed.')
+        with coordinator_lock(self.config):
+            recover_publications(self)
+            commit = engine.applied_plan(self.root, engine.MERGE_TRAILER, plan_sha256) or engine.merge_pages(
+                self.root, names, into, plan_sha256, accept_text_loss=accept_text_loss)
+        result = {key: value for key, value in (current or {}).items() if key != 'prepared'}
+        return dict(result, applied=True, commit=commit, plan_sha256=plan_sha256)
 
     def capture_source(self, source, origin, idempotency_key, *, compat=None):
         """Capture an unchanged typed source from an issued controller principal.

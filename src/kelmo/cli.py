@@ -104,8 +104,8 @@ def shared_opener(root, profile_path):
 # file or standard input is read and checked by the CLI and sent as content. Hooks (phase 8), the worker
 # and the operator verbs move with their phases.
 DAEMON_COMMANDS = frozenset({'status', 'trace', 'logs', 'show', 'forget', 'list', 'search', 'graph', 'pages',
-                             'page', 'queue', 'add', 'promote', 'create', 'reconcile', 'register', 'remove', 'tool',
-                             'context', 'resolution', 'worker', 'dream', 'client'})
+                             'page', 'queue', 'add', 'promote', 'create', 'reconcile', 'register', 'remove', 'move',
+                             'merge', 'tool', 'context', 'resolution', 'worker', 'dream', 'client'})
 STDIN_COMMANDS = frozenset({'tool', 'resolution'})
 # What a state core lends to a command it runs for the CLI (`state.cli`): its Service, and the command's
 # sources and standard input as the CLI sent them.
@@ -663,6 +663,15 @@ def dispatch(args, commands):
             return service.remove_pages(args.targets, apply=args.apply, plan_sha256=args.plan_sha256,
                                         accept_dangling_links=args.accept_dangling_links,
                                         accept_text_loss=args.accept_text_loss)
+        if args.command == 'move':
+            return service.move_pages(args.sources, args.to_project, apply=args.apply,
+                                      plan_sha256=args.plan_sha256)
+        if args.command == 'merge':
+            from .creation import merge_file
+            return service.merge_pages(args.sources, args.into, merge_file=merge_file(args, read_source),
+                                       apply=args.apply, plan_sha256=args.plan_sha256,
+                                       accept_text_loss=args.accept_text_loss,
+                                       accept_dangling_links=args.accept_dangling_links)
         if args.command == 'tool':
             from .mcp import compat
             raw = read_input(EXECUTOR_INPUT_LIMIT + 1)

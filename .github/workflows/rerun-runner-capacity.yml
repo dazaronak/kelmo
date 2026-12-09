@@ -1,52 +1,99 @@
 name: Rerun jobs that got no runner
 
-# GitHub sometimes cannot hand out a hosted macOS arm64 runner. The job then waits about 15 minutes and ends
-# cancelled with no runner and no steps ("The job was not acquired by Runner of type hosted even after multiple
-# attempts"), and a release stops before PyPI although no code ran. This reruns such a run's failed jobs, at most
-# three times, and only when every failed or cancelled job is one that never got a runner: a job that ran and
-# failed is never rerun here.
+# GitHub sometimes cannot hand out a hosted macOS arm64 runner. A job that is given a machine starts within
+# seconds; one that is not waits 15 minutes and ends cancelled with no runner and no steps ("The job was not
+# acquired by Runner of type hosted even after multiple attempts"), and a release stops before PyPI although no
+# code ran. This watches each CI and Release run from its start. When a macOS job is still queued after
+# WAIT_SECONDS it cancels the run instead of waiting out the 15 minutes, and it reruns the failed jobs of an
+# attempt in which every failed job never ran, at most MAX_RERUNS times. A job that ran and failed is never
+# rerun here, and a run someone else cancelled is left alone.
 #
 # workflow_run always runs this file from the default branch with the repository's token. It checks out nothing
-# and reads only run and job metadata through the API.
+# and reads only run and job metadata through the API. `requested` is not sent for a rerun, so one job follows
+# the run through all its attempts.
 
 on:
   workflow_run:
     workflows: ["CI", "Release"]
-    types: [completed]
+    types: [requested]
 
 permissions:
   actions: write
 
 jobs:
   rerun:
-    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 300
     concurrency:
       group: rerun-runner-capacity-${{ github.event.workflow_run.id }}
       cancel-in-progress: false
     steps:
-      - name: Rerun the failed jobs if none of them ever got a runner
+      - name: Follow the run and draw again when no macOS runner comes
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
-          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          WAIT_SECONDS: "180"
+          MAX_RERUNS: "12"
         run: |
           set -euo pipefail
-          jobs="$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
-            --jq '.jobs[] | select(.conclusion == "cancelled" or .conclusion == "failure" or .conclusion == "timed_out")
-                  | [.name, ((.runner_name // "") == "" and ((.steps // []) | length) == 0)] | @tsv')"
-          if [ -z "$jobs" ]; then
-            echo "Attempt $ATTEMPT has no failed or cancelled job; nothing to do."
-            exit 0
-          fi
-          ran="$(printf '%s\n' "$jobs" | awk -F '\t' '$2 == "false" {print $1}')"
-          if [ -n "$ran" ]; then
-            echo "Attempt $ATTEMPT has jobs that ran and failed; not rerunning:"
-            printf '%s\n' "$ran"
-            exit 0
-          fi
-          names="$(printf '%s\n' "$jobs" | cut -f1 | paste -sd ',' -)"
-          echo "::warning title=Hosted runner not acquired::${names} (attempt ${ATTEMPT}); rerunning the failed jobs"
-          gh run rerun "$RUN_ID" --failed --repo "$REPO"
+          api() { gh api --paginate "repos/$REPO/actions/runs/$RUN_ID$1"; }
+          reruns=0
+          cancelled=0
+          while :; do
+            # DRY_RUN with ATTEMPT names an earlier attempt of a finished run and prints what would have been done.
+            read -r status conclusion attempt < <(api "${ATTEMPT:+/attempts/$ATTEMPT}" \
+              | jq -r '[.status, (.conclusion // "none"), .run_attempt] | @tsv')
+            jobs="$(api "/attempts/$attempt/jobs?per_page=100" | jq -s '[.[].jobs[]]')"
+            if [ "$status" != completed ]; then
+              # A macOS job that is given a machine starts within seconds. One still queued after the wait has none,
+              # and GitHub would only cancel it itself at 15 minutes.
+              stuck="$(printf '%s' "$jobs" | jq -r --argjson wait "$WAIT_SECONDS" '
+                .[] | select(.status == "queued" and ((.runner_name // "") == "")
+                             and any(.labels[]?; startswith("macos"))
+                             and (now - (.created_at | fromdateiso8601)) > $wait) | .name')"
+              if [ -n "$stuck" ] && [ "$cancelled" != "$attempt" ]; then
+                echo "::warning title=No macOS runner after ${WAIT_SECONDS}s::${stuck//$'\n'/, } (attempt ${attempt}); cancelling to draw again"
+                [ -n "${DRY_RUN:-}" ] && exit 0
+                gh run cancel "$RUN_ID" --repo "$REPO" || true
+                cancelled="$attempt"
+              fi
+              [ -n "${DRY_RUN:-}" ] && { echo "Attempt $attempt is $status; nothing stuck."; exit 0; }
+              sleep 20
+              continue
+            fi
+            if [ "$conclusion" = success ]; then
+              echo "Attempt $attempt succeeded."
+              exit 0
+            fi
+            # Rerun only what never ran: a job that ran and failed is a real failure and stays failed. After our own
+            # cancel the jobs cut short were running fine, so only a job that failed by itself stops the rerun.
+            if [ "$cancelled" = "$attempt" ]; then
+              ran="$(printf '%s' "$jobs" | jq -r '.[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name')"
+            elif [ "$conclusion" = cancelled ]; then
+              echo "Attempt $attempt was cancelled by someone else; leaving it."
+              exit 0
+            else
+              ran="$(printf '%s' "$jobs" | jq -r '
+                .[] | select(.conclusion == "cancelled" or .conclusion == "failure" or .conclusion == "timed_out")
+                    | select(((.runner_name // "") != "") or ((.steps // []) | length) > 0) | .name')"
+            fi
+            if [ -n "$ran" ]; then
+              echo "Attempt $attempt has jobs that ran and failed; not rerunning:"
+              printf '%s\n' "$ran"
+              exit 0
+            fi
+            if [ "$reruns" -ge "$MAX_RERUNS" ]; then
+              echo "::error title=No macOS runner::Gave up after $reruns reruns; rerun the failed jobs by hand."
+              exit 1
+            fi
+            echo "::warning title=Hosted runner not acquired::attempt ${attempt}; rerunning the failed jobs"
+            [ -n "${DRY_RUN:-}" ] && exit 0
+            gh run rerun "$RUN_ID" --failed --repo "$REPO" || gh run rerun "$RUN_ID" --repo "$REPO"
+            reruns=$((reruns + 1))
+            # The new attempt takes a moment to appear; until then the run still reads as completed.
+            for _ in $(seq 30); do
+              [ "$(api "" | jq -r '.run_attempt')" != "$attempt" ] && break
+              sleep 5
+            done
+          done

@@ -131,6 +131,87 @@ in the knowledge repository; its message lists what was removed and what loss
 was accepted. Text removed with a page is still in that repository at the commit
 before, and it comes back only as a new page under another name.
 
+A registered page moves to another project the same way. `kelmo move PAGE...
+--to-project PROJECT` shows the plan and its `plan_sha256`; the same command
+with `--apply --plan-sha256 PLAN_SHA256` publishes it. The page keeps its page
+ID, its facts, its narratives and its hand-written text, and it keeps its file
+name under the directory of the new project. The old path redirects to the
+page: a note that names the old path with `--target` arrives at the page,
+`kelmo page OLD_PATH` answers with it, and a worktree bound to it still gets
+it. A move back to the first project is the
+same command. A move loses nothing, so it has no loss to accept, and a client
+with requester authority applies any plan.
+
+The parent of the page and the map of its old project stop listing it, and the
+map of the new project lists it where one of them did. A parent that moves in
+the same command stays the parent; otherwise a page that had a parent hangs
+from the map of the new project. Every moved fact gets a new revision, so a
+narrative that depends on one becomes stale, as after any edit of that fact.
+The preview names those narratives. It also lists the links that hand-written
+text of other files keeps to the old path; the command does not rewrite them.
+
+A move refuses a project that has no project map, a project map, a person
+page, a page that holds a protected rule, and a page with a child page that the
+command does not move too. It refuses a feature page, the subject of an
+accepted action, a page that links to either, and a page enrolled with a
+repository: those are bound by enrollment, which the command does not change.
+It refuses a destination path that is registered, was removed, or redirects to
+another page. A page selected for HOT in `kelmo.toml` and a page that a waiting
+note selected are refused as in a removal.
+
+Pages of one project merge into one page with `kelmo merge PAGE... --into
+PAGE`. The editor takes no part. The session that runs the command writes the
+merged facts itself and signs for them:
+
+1. `kelmo merge PAGE... --into PAGE` lists every fact of the pages that leave
+   (`facts`) and of the page that stays (`into_facts`), each with its text,
+   status and revision.
+2. The session writes a JSON merge file and previews it with `--file
+   MERGE_FILE`. The preview checks the file and prints a `plan_sha256`.
+3. The same command with `--apply --plan-sha256 PLAN_SHA256` publishes.
+
+```json
+{"facts": [{"fact_key": "demo.export-schedule", "text": "Exports run nightly at 02:00 UTC."}],
+ "merged": [{"fact_key": "demo.export-nightly", "into": "demo.export-schedule"}],
+ "attestation": {"model": "MODEL", "statement": "I read every listed fact; each is kept or folded."}}
+```
+
+`facts` names each fact that stays, with its text of 1 to 400 characters,
+rewritten or not. `merged` names each fact folded into another one; `into` is
+the key of a fact the kept page keeps. Every fact of a page that leaves is
+named exactly once, in one list or the other. A fact of the kept page may be
+named too. `attestation` names the model that wrote the text and carries its
+statement. Kelmo checks that every fact is accounted for; it does not compare
+meanings, numbers or dates. The attestation is what answers for the text.
+
+A fact in `facts` moves to the kept page with the text of the file and keeps
+its key and status. A fact in `merged` moves to the kept page and is retired
+with its own text, so no fact is deleted and every old text stays in the
+history. Only that one status changes: open work (`backlog`, `in-progress`)
+folds only into open work, and closing it is a change for an ordinary note. The
+merge file is archived as a note; every fact the merge changed cites it, and
+the attestation is in it. Then the pages that leave are removed, and their
+paths, with every older path that redirected to them, redirect to the kept
+page.
+
+A merge takes 1 to 20 pages of the project of the kept page; a page of another
+project is moved there first. It refuses a project map or a person page on
+either side, a protected rule among the facts, and a page that leaves while it
+holds a narrative, has child pages, is the subject of an accepted action, is
+linked from a person page, indexes a fact of another page or is selected for
+HOT in `kelmo.toml`. It also refuses while a waiting note selects any page of
+the merge, the kept page included. Open work stays only on a work page. A fact
+that links to a page that leaves is refused, in the merge file and on any other
+page: the link would break when the page goes. Two losses are accepted only by
+name, as in a removal. `--accept-dangling-links` accepts that hand-written text
+of other files keeps links to a page that leaves; the preview lists them as
+`dangling_links` and the command does not rewrite them. `--accept-text-loss`
+accepts that the hand-written text of a page that leaves goes with it; the
+preview shows that text. A plan that accepts either loss is applied on the
+server host. A client with requester authority applies a plan that accepts
+none. An apply sent again finishes a merge that stopped half way
+and answers with its commit.
+
 An apply that is sent twice, as after a lost answer, answers as applied with the
 same commit. A path that names no file is refused as a mistake; a page removed
 earlier is reported as already removed.

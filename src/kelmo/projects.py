@@ -137,19 +137,28 @@ def resolve(config, cwd):
     return next(iter(owners))
 
 
-def project_aliases(registry):
-    """Project names retained by redirects to the same registered map identity."""
+def _renamed_projects(registry):
+    """(old name, current name) of every project whose map's own old path redirects to a registered map.
+
+    Only that redirect names a rename. A page that moved into another project, or left into its map,
+    redirects there too, and says nothing about the project it came from.
+    """
     from .wiki import pages
     maps = {entry['page_id']: pages.project_of(target) for target, entry in registry['pages'].items()
             if entry.get('layout') == 'project-map' and entry.get('page_id')}
-    result = {}
     for target, identity in registry.get('redirects', {}).items():
         previous = pages.project_of(target)
-        current = maps.get(identity)
-        if previous and current and previous != current:
-            if previous in result and result[previous] != current:
+        if previous and identity in maps and target.rsplit('/', 1)[-1] == previous + '.md':
+            yield previous, maps[identity]
+
+
+def project_aliases(registry):
+    """Project names retained by redirects to the same registered map identity."""
+    result = {}
+    for previous, current in _renamed_projects(registry):
+        if previous != current:
+            if result.setdefault(previous, current) != current:
                 raise KelmoError('E_CONFLICT', 'A project redirect names different map identities.')
-            result[previous] = current
     return result
 
 
@@ -160,15 +169,13 @@ def canonical_project(registry, project):
         return None
     if pages.project_entry(registry, project):
         return project
-    maps = {entry['page_id']: pages.project_of(target) for target, entry in registry['pages'].items()
-            if entry.get('layout') == 'project-map' and entry.get('page_id')}
-    matches = {maps[identity] for target, identity in registry.get('redirects', {}).items()
-               if pages.project_of(target) == project and identity in maps}
+    matches = {current for previous, current in _renamed_projects(registry) if previous == project}
     return next(iter(matches)) if len(matches) == 1 else None
 
 
 def resolve_bound_work(registry, project, bound_project, work):
-    """Return the registered work path, following a project-rename redirect if present."""
+    """Return the registered work path, following the redirect of a renamed project, a moved page or a
+    merged page. A removed page resolves to nothing."""
     from .wiki import pages
     if (not isinstance(project, str) or not pages.PROJECT.fullmatch(project)
             or (bound_project is not None and (not isinstance(bound_project, str)
@@ -176,14 +183,18 @@ def resolve_bound_work(registry, project, bound_project, work):
             or not isinstance(work, str)
             or not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*(?:/[a-z0-9]+(?:-[a-z0-9]+)*)*', work)):
         return None
-    if bound_project not in (None, project):
-        old = pages.project_directory(bound_project) + '/' + work + '.md'
-        page_id = registry.get('redirects', {}).get(old)
-        matches = [target for target, entry in registry['pages'].items()
-                   if entry['page_id'] == page_id and pages.project_of(target) == project]
-        return matches[0] if page_id and len(matches) == 1 else None
-    target = pages.project_directory(project) + '/' + work + '.md'
-    return target if target in registry['pages'] else None
+    own = bound_project in (None, project)
+    target = pages.project_directory(project if own else bound_project) + '/' + work + '.md'
+    if own and target in registry['pages']:
+        return target
+    if target in registry.get('compatibility', {}).get('removed', {}):
+        return None
+    page_id = registry.get('redirects', {}).get(target)
+    # A binding made under the project's old name must land in the project it became; a page bound in
+    # this project is followed wherever it was moved.
+    matches = [name for name, entry in registry['pages'].items()
+               if entry['page_id'] == page_id and (own or pages.project_of(name) == project)]
+    return matches[0] if page_id and matches else None
 
 
 def _name(name):

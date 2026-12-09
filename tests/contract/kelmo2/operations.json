@@ -1310,6 +1310,143 @@
     "replay": "read"
   },
   {
+    "access": "write",
+    "arguments": {
+      "accept_dangling_links": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
+      "accept_text_loss": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
+      "into": {
+        "required": true,
+        "types": [
+          "string"
+        ]
+      },
+      "merge_file": {
+        "required": true,
+        "types": [
+          "object"
+        ]
+      },
+      "plan_sha256": {
+        "required": true,
+        "types": [
+          "string"
+        ]
+      },
+      "sources": {
+        "required": true,
+        "types": [
+          "array"
+        ]
+      }
+    },
+    "lanes": [
+      "write"
+    ],
+    "name": "state.merge",
+    "replay": "keyed"
+  },
+  {
+    "access": "read",
+    "arguments": {
+      "accept_dangling_links": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
+      "accept_text_loss": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
+      "into": {
+        "required": true,
+        "types": [
+          "string"
+        ]
+      },
+      "merge_file": {
+        "required": false,
+        "types": [
+          "null",
+          "object"
+        ]
+      },
+      "sources": {
+        "required": true,
+        "types": [
+          "array"
+        ]
+      }
+    },
+    "lanes": [
+      "read"
+    ],
+    "name": "state.merge_preview",
+    "replay": "read"
+  },
+  {
+    "access": "write",
+    "arguments": {
+      "plan_sha256": {
+        "required": true,
+        "types": [
+          "string"
+        ]
+      },
+      "project": {
+        "required": true,
+        "types": [
+          "string"
+        ]
+      },
+      "sources": {
+        "required": true,
+        "types": [
+          "array"
+        ]
+      }
+    },
+    "lanes": [
+      "write"
+    ],
+    "name": "state.move",
+    "replay": "keyed"
+  },
+  {
+    "access": "read",
+    "arguments": {
+      "project": {
+        "required": true,
+        "types": [
+          "string"
+        ]
+      },
+      "sources": {
+        "required": true,
+        "types": [
+          "array"
+        ]
+      }
+    },
+    "lanes": [
+      "read"
+    ],
+    "name": "state.move_preview",
+    "replay": "read"
+  },
+  {
     "access": "read",
     "arguments": {
       "target": {

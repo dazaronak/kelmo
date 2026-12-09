@@ -1921,6 +1921,20 @@ def _preserve_v3(previous, result, vault, action_operation, semantic_operation=N
     if sum(value is not None for value in (action_operation, semantic_operation, registration, project_map,
                                            page_ops)) > 1:
         raise OwnershipConflict('One publication carries one prepared journal intent')
+    if page_ops is not None and 'move' in page_ops:
+        # A page that shows a feature or an action, or holds a rule, is refused by the transform itself,
+        # so the guard runs with no exception.
+        if result != apply_page_moves(previous, **page_ops['move'])[0]:
+            raise OwnershipConflict('Move publication differs from its exact page transform')
+        return ownership_guard(previous, result)
+    if page_ops is not None and 'merge' in page_ops:
+        # The page part of a merge: sources whose facts already moved leave into the kept page by the exact
+        # transform, and the guard runs with no exception, so a page that shows a feature changes only
+        # when its enrollment says so.
+        merge = page_ops['merge']
+        if result != apply_page_merges(previous, merge['sources'], merge['into']):
+            raise OwnershipConflict('Merge publication differs from its exact page transform')
+        return ownership_guard(previous, result)
     if page_ops is not None:
         # An unregistered file belongs to no registry record; an empty registered page leaves by the exact
         # transform. Neither removes a fact or a narrative, so the guard's rules hold unchanged. The pages
@@ -2214,16 +2228,18 @@ def _commit_registry(vault, registry, title, wiki_root=None, *, _wiki_locked=Fal
         # is refused below as uncommitted knowledge.
         _refuse_claimed_files(wiki_root, previous, registry)
     rendered = render_v3(vault, registry, wiki_root)
-    if isinstance(_project_map, tuple):
-        _, moves = apply_project_rename(previous, *_project_map)
-        for source, destination in moves.items():
-            source_path, destination_path = wiki_root / source, wiki_root / destination
-            if any(part.is_symlink() for part in (source_path, *source_path.parents)) or not source_path.is_file():
-                raise OwnershipConflict('Original project page is missing or unsafe: ' + source)
-            rendered[destination_path] = pages.render_v3_page(
-                destination, source_path.read_text(encoding='utf-8'), registry)
-            rendered[source_path] = None
-    for target in (*(_page_ops or {}).get('files', ()), *(_page_ops or {}).get('pages', ())):
+    page_ops = _page_ops or {}
+    moves = (apply_project_rename(previous, *_project_map)[1] if isinstance(_project_map, tuple)
+             else apply_page_moves(previous, **page_ops['move'])[1] if 'move' in page_ops else {})
+    for source, destination in moves.items():
+        source_path, destination_path = wiki_root / source, wiki_root / destination
+        if any(part.is_symlink() for part in (source_path, *source_path.parents)) or not source_path.is_file():
+            raise OwnershipConflict('Original page is missing or unsafe: ' + source)
+        rendered[destination_path] = pages.render_v3_page(
+            destination, source_path.read_bytes().decode('utf-8'), registry)
+        rendered[source_path] = None
+    for target in (*page_ops.get('files', ()), *page_ops.get('pages', ()),
+                   *page_ops.get('merge', {}).get('sources', ())):
         rendered[wiki_root / target] = None
     budget = policy.check(vault, rendered, wiki_root=wiki_root)
     if not budget['ok']:
@@ -2562,9 +2578,7 @@ def _removal_refusal(registry, target, batch):
     entry = entries.get(target)
     if entry is None:
         return 'Page ' + str(target)[:120] + ' is not registered.'
-    identity = entry['page_id']
-    people = person_targets(registry)
-    if entry['layout'] == 'project-map' or target in people:
+    if entry['layout'] == 'project-map' or target in person_targets(registry):
         return 'Page ' + target + ' is a project map or a person page and stays.'
     held = sorted((key, fact.get('status', '')) for key, fact in registry['facts'].items()
                   if target in (fact['target'], fact.get('index_target')))
@@ -2572,15 +2586,21 @@ def _removal_refusal(registry, target, batch):
         return ('Page ' + target + ' holds ' + str(len(held)) + ' facts ('
                 + ', '.join(key + ' ' + status for key, status in held[:5]) + ('; ...' if len(held) > 5 else '')
                 + '); a removal never drops a fact, so the page stays while a fact lives on it.')
+    return next(_page_ties(registry, target, batch), None)
+
+
+def _page_ties(registry, target, batch):
+    """What besides facts keeps a registered page where it is, one sentence each."""
+    entries = registry['pages']
+    identity = entries[target]['page_id']
     if any(narrative['page_id'] == identity for narrative in registry['narratives'].values()):
-        return 'Page ' + target + ' holds a narrative and stays.'
+        yield 'Page ' + target + ' holds a narrative and stays.'
     if any(other['parent'] == target for name, other in entries.items() if name not in batch):
-        return 'Page ' + target + ' has child pages; remove or re-home them first.'
+        yield 'Page ' + target + ' has child pages; remove or re-home them first.'
     if any(action['subject_id'] == identity for action in registry['actions'].values()):
-        return 'Page ' + target + ' is the subject of an accepted action and stays.'
-    if any(identity in entries[name]['links'] for name in people if name in entries):
-        return 'Page ' + target + ' is linked from a person page, which changes only through a rule-change source.'
-    return None
+        yield 'Page ' + target + ' is the subject of an accepted action and stays.'
+    if any(identity in entries[name]['links'] for name in person_targets(registry) if name in entries):
+        yield 'Page ' + target + ' is linked from a person page, which changes only through a rule-change source.'
 
 
 def apply_page_removals(registry, targets, stamp=None):
@@ -2664,15 +2684,16 @@ def _removal_title(plan, plan_sha256):
     return '\n'.join(lines)
 
 
-def applied_removal(vault, plan_sha256):
+def applied_plan(vault, trailer, plan_sha256):
     """The knowledge commit that published this reviewed plan, or None. A retry after a lost answer
-    finds its own publication here, so it answers as done instead of failing on files already gone."""
+    finds its own publication here, so it answers as done instead of failing on pages already gone.
+    `trailer` is the command's own: REMOVAL_TRAILER, MERGE_TRAILER or MOVE_TRAILER."""
     config = Config.load(Path(vault).resolve())
     # A plan of unregistered files only changes no registry, so in a vault whose wiki is a repository of
     # its own the commit is there and nowhere else.
     for repository in dict.fromkeys((config.knowledge_git_root, repository_root(config.wiki.resolve()))):
         found = git(repository, 'log', '-1', '--format=%H', '--fixed-strings', '--grep',
-                    REMOVAL_TRAILER + plan_sha256).strip()
+                    trailer + plan_sha256).strip()
         if found:
             return found
     return None
@@ -2810,6 +2831,456 @@ def remove_pages(vault, plan, *, removed_at):
                          _page_ops={'files': plan['files'], 'pages': plan['pages'], 'stamp': stamp}, _force=True)
         return git(config.knowledge_git_root, 'rev-parse', 'HEAD').strip()
     return _with_publication_lock(vault, remove)
+
+
+MERGE_TRAILER = 'Kelmo-Merge-Plan: '
+OPEN_STATUSES = ('backlog', 'in-progress')
+
+
+def _merge_sources(registry, sources, into):
+    """Refusals of a merge's pages, as (target, message), before any fact is read."""
+    entries, refused = registry['pages'], []
+    people = person_targets(registry)
+    home = entries.get(into)
+    if home is None:
+        refused.append((into, 'Page ' + str(into)[:120] + ' is not registered; merge into a registered page.'))
+    elif home['layout'] == 'project-map' or into in people or home.get('category') == 'you':
+        refused.append((into, 'Page ' + into + ' is a project map or a person page; merge into an ordinary page.'))
+    elif home['layout'] == 'feature':
+        refused.append((into, 'Page ' + into + ' is a feature page, bound by enrollment; merge into an ordinary '
+                              'page.'))
+    for source in sources:
+        entry = entries.get(source)
+        if entry is None:
+            refused.append((source, 'Page ' + str(source)[:120] + ' is not registered.'))
+        elif source == into:
+            refused.append((source, 'Page ' + source + ' cannot be merged into itself.'))
+        elif home is not None and pages.project_of(source) != pages.project_of(into):
+            refused.append((source, 'Page ' + source + ' belongs to another project; move it into the project of '
+                                    + into + ' first.'))
+        elif entry['layout'] == 'project-map' or source in people:
+            refused.append((source, 'Page ' + source + ' is a project map or a person page and stays.'))
+        elif _shows_subject(registry, entry):
+            # Its links would pass to the kept page and change which pages show the subject.
+            refused.append((source, 'Page ' + source + ' shows a feature or an action by enrollment; update that '
+                                    'enrollment or drop the link first.'))
+    return refused
+
+
+def merge_facts(registry, sources):
+    """The facts a merge must account for: every fact on a source."""
+    return {key: fact for key, fact in registry['facts'].items() if fact['target'] in sources}
+
+
+def merge_changes(registry, sources, into, merge_file):
+    """The declared fact changes one merge file asks for, or the refusals that stop them.
+
+    The file is written by the session that merges: `facts` lists every resulting fact it keeps, each
+    {fact_key, text}, and `merged` lists each fact folded into another, {fact_key, into}. Every fact of
+    a source is named exactly once. A fact of the kept page may be rewritten too. Status never changes,
+    except that a folded fact is retired; an open fact folds only into an open fact. The result is the
+    wiki-changes and fact-checks the declared publication path applies with no model.
+    """
+    refused = []
+    if not isinstance(merge_file, dict) or set(merge_file) - {'facts', 'merged', 'attestation'}:
+        return None, [(None, 'A merge file is an object with facts, merged and attestation.')]
+    kept = merge_file.get('facts') or []
+    folded = merge_file.get('merged') or []
+    attestation = merge_file.get('attestation')
+    if (not isinstance(attestation, dict) or set(attestation) != {'model', 'statement'}
+            or not all(isinstance(value, str) and value.strip() for value in attestation.values())):
+        refused.append((None, 'The merge file needs an attestation {model, statement}: the model that wrote the '
+                              'text and its statement that every listed fact was read and is kept or folded.'))
+    if (not isinstance(kept, list) or not isinstance(folded, list)
+            or not all(isinstance(item, dict) and set(item) == {'fact_key', 'text'} for item in kept)
+            or not all(isinstance(item, dict) and set(item) == {'fact_key', 'into'} for item in folded)):
+        return None, refused + [(None, 'facts holds {fact_key, text} items and merged holds {fact_key, into} items.')]
+    facts = registry['facts']
+    owed = merge_facts(registry, sources)
+    own = {key for key, fact in facts.items() if fact['target'] == into}
+    named = [item['fact_key'] for item in kept + folded]
+    for key in sorted({key for key in named if named.count(key) > 1}):
+        refused.append((key, 'Fact ' + str(key)[:120] + ' is named more than once in the merge file.'))
+    for key in sorted(set(named) - owed.keys() - own):
+        refused.append((key, 'Fact ' + str(key)[:120] + ' is neither on a merged page nor on ' + into + '.'))
+    for key in sorted(owed.keys() - set(named)):
+        refused.append((key, 'Fact ' + key + ' of ' + owed[key]['target'] + ' is not in the merge file; keep it '
+                             'under facts or fold it under merged.'))
+    survivors = ({item['fact_key'] for item in kept} | (own - set(named))) - {item['fact_key'] for item in folded}
+    changes, checks = [], []
+    for item in kept:
+        key, fact = item['fact_key'], facts.get(item['fact_key'])
+        if fact is None:
+            continue
+        if fact.get('protected') or fact.get('mandatory'):
+            refused.append((key, 'Fact ' + key + ' is a protected rule and changes only through a rule-change source.'))
+        if not isinstance(item['text'], str) or not item['text'].strip() or len(item['text']) > 400:
+            refused.append((key, 'Fact ' + key + ' needs text of 1 to 400 characters.'))
+        elif links.spelled_links(item['text'], sources, registry):
+            refused.append((key, 'Fact ' + key + ' links to a page that leaves; link the kept page instead.'))
+        if fact['status'] in OPEN_STATUSES and registry['pages'].get(into, {}).get('kind') != 'work':
+            refused.append((key, 'Fact ' + key + ' is open work (' + fact['status'] + ') and ' + into + ' is not a '
+                                 'work page; merge into a work page.'))
+        changes.append({'fact_key': key, 'target': into, 'text': item['text'], 'status': fact['status'],
+                        'expected_revision': fact['revision'], 'replaces': []})
+    for item in folded:
+        key, fact, target = item['fact_key'], facts.get(item['fact_key']), facts.get(item['into'])
+        if fact is None:
+            continue
+        if item['into'] not in survivors or target is None:
+            refused.append((key, 'Fact ' + key + ' folds into ' + str(item['into'])[:120] + ', which is not a fact '
+                                 'the kept page keeps.'))
+        elif fact['status'] in OPEN_STATUSES and target['status'] not in OPEN_STATUSES:
+            refused.append((key, 'Fact ' + key + ' is open work (' + fact['status'] + ') and folds only into open '
+                                 'work; ' + item['into'] + ' is ' + target['status'] + '. That is a status change: '
+                                 'make it with an ordinary note.'))
+        if fact.get('protected') or fact.get('mandatory'):
+            refused.append((key, 'Fact ' + key + ' is a protected rule and changes only through a rule-change source.'))
+        changes.append({'fact_key': key, 'target': into, 'text': fact['text'], 'status': 'retired',
+                        'expected_revision': fact['revision'], 'replaces': []})
+    for change in changes:
+        checks.append({'fact_key': change['fact_key'], 'verified_match': {
+            'result': 'existing', 'fact_key': change['fact_key'], 'revision': change['expected_revision']}})
+    if not changes and not refused:
+        refused.append((None, 'The merged pages hold no facts; remove them with kelmo remove instead.'))
+    return ({'changes': changes, 'checks': checks, 'attestation': attestation} if not refused else None), refused
+
+
+def merge_note(sources, into, plan_sha256, merge_file, prepared):
+    """The note a merge archives: its evidence. Every fact the merge rewrote cites it."""
+    attestation = merge_file['attestation']
+    lines = ['# Merge of ' + ', '.join(sources) + ' into ' + into, '',
+             'Attested by ' + attestation['model'] + ': ' + attestation['statement'], '',
+             MERGE_TRAILER + plan_sha256, '',
+             '```wiki-changes', json.dumps(prepared['changes'], indent=1, ensure_ascii=False), '```', '',
+             '```fact-checks', json.dumps(prepared['checks'], indent=1, ensure_ascii=False), '```', '']
+    return '\n'.join(lines)
+
+
+def apply_page_merges(registry, sources, into):
+    """The page part of a merge, once the facts have moved: empty sources leave into the kept page.
+
+    Each source must hold no fact and no narrative any more. Its entry is dropped; its links join the
+    kept page's links; a link to it from another page now names the kept page; its aliases join the kept
+    page's aliases; every redirect that named it and its own path now redirect to the kept page. No
+    tombstone is written: the redirect reserves the path, and a note that still names the source lands on
+    the kept page, where its facts now are.
+    """
+    sources = list(dict.fromkeys(sources))
+    entries = registry['pages']
+    for source in sources:
+        refusal = _removal_refusal(registry, source, sources)
+        if refusal:
+            raise KelmoError('E_INPUT', refusal)
+    if into not in entries or into in sources:
+        raise KelmoError('E_INPUT', 'Page ' + str(into)[:120] + ' is not a registered page outside the merge.')
+    result = copy.deepcopy(registry)
+    heir = entries[into]['page_id']
+    gone = {entries[source]['page_id'] for source in sources}
+    home = result['pages'][into]
+    for source in sources:
+        entry = entries[source]
+        home['links'] += [link for link in entry['links'] if link != heir and link not in gone
+                          and link not in home['links']]
+        aliases = [alias for alias in entry.get('aliases') or () if alias not in (home.get('aliases') or ())]
+        if aliases and 'aliases' in home:
+            home['aliases'] = [*home['aliases'], *aliases]
+        del result['pages'][source]
+    for target, entry in result['pages'].items():
+        named = dict.fromkeys(heir if link in gone else link for link in entry['links'])
+        entry['links'] = [link for link in named if not (target == into and link == heir)]
+        if _content(entry) != _content(entries[target]):
+            entry['previous_revision'] = entry['revision']
+            entry['revision'] = entity_revision(entry)
+    for path, identity in list(result['redirects'].items()):
+        if identity in gone:
+            result['redirects'][path] = heir
+    for source in sources:
+        result['redirects'][source] = heir
+    validate_registry(result)
+    return result
+
+
+def merge_plan(vault, sources, into, *, merge_file=None, waiting=(), accept_text_loss=False,
+               accept_dangling_links=False):
+    """What one merge would publish, with every refusal that stops it; nothing is written.
+
+    Without `merge_file` the plan lists every fact the merge must account for, so the session can
+    write the merged text; with it the plan also carries the declared changes. `plan_sha256` covers the
+    pages, their facts and revisions, the accepted loss and the merge file, so what is applied is what
+    the session read and wrote.
+    """
+    vault = Path(vault).resolve()
+    config = Config.load(vault)
+    registry = load_registry(vault)
+    sources = list(dict.fromkeys(sources))
+    refused = [{'target': target, 'code': 'E_INPUT', 'message': message}
+               for target, message in _merge_sources(registry, sources, into)]
+    for operation, selected in sorted(waiting):
+        for target in sorted(set(selected).intersection([*sources, into])):
+            refused.append({'target': target, 'code': 'E_CONFLICT', 'message': 'A waiting note selects page '
+                            + target + '; merge after that note is published.'})
+    base = {'sources': sources, 'into': into}
+    if refused:
+        return dict(base, refused=refused)
+    entries = registry['pages']
+    for key, fact in sorted(registry['facts'].items()):
+        if fact.get('index_target') in sources:
+            refused.append({'target': fact['index_target'], 'code': 'E_INPUT', 'message': 'Page '
+                            + fact['index_target'] + ' indexes fact ' + key + ' and stays.'})
+    for source in sources:
+        refused += [{'target': source, 'code': 'E_INPUT', 'message': message}
+                    for message in _page_ties(registry, source, sources)]
+        try:
+            removable_page(vault, registry, source, accept_text_loss=accept_text_loss)
+        except KelmoError as error:
+            refused.append({'target': source, 'code': error.code, 'message': str(error)})
+    owed = merge_facts(registry, sources)
+    listed = {key: {'text': fact['text'], 'status': fact['status'], 'revision': fact['revision'],
+                    'target': fact['target']} for key, fact in sorted(owed.items())}
+    own = {key: {'text': fact['text'], 'status': fact['status'], 'revision': fact['revision']}
+           for key, fact in sorted(registry['facts'].items()) if fact['target'] == into}
+    texts = {}
+    for source in sources:
+        path = config.wiki / source
+        texts[source] = pages.unmanaged_text(path.read_bytes().decode('utf-8')) if path.is_file() else ''
+    plan = dict(base, facts=listed, into_facts=own,
+                pages={target: {'page_id': entries[target]['page_id'], 'revision': entries[target]['revision']}
+                       for target in [*sources, into]},
+                text={source: text for source, text in texts.items() if text})
+    prepared = None
+    if merge_file is not None:
+        prepared, problems = merge_changes(registry, sources, into, merge_file)
+        refused += [{'target': target, 'code': 'E_INPUT', 'message': message} for target, message in problems]
+    # A link to a page that leaves would break in the publication that removes it, after the facts moved.
+    found = links.inbound(config.wiki, sources, registry)
+    refused += [{'target': None, 'code': 'E_INPUT', 'message': f'A registered fact links to a page of this merge '
+                 f'({source}:{line} -> {link}); change that fact through a note first.'}
+                for source, line, link in found['managed']]
+    if not accept_dangling_links:
+        refused += [{'target': None, 'code': 'E_INPUT', 'message': f'Hand-written text links to a page of this '
+                     f'merge ({source}:{line} -> {link}); pass --accept-dangling-links to merge anyway.'}
+                    for source, line, link in found['hand_written']]
+    plan['dangling_links'] = [list(row) for row in found['hand_written']]
+    if refused:
+        return dict(plan, refused=refused)
+    plan['plan_sha256'] = digest(encoded({'facts': listed, 'into_facts': own, 'pages': plan['pages'],
+                                          'accept_text_loss': bool(accept_text_loss),
+                                          'accept_dangling_links': bool(accept_dangling_links),
+                                          'dangling_links': plan['dangling_links'], 'merge_file': merge_file}))
+    plan['accepted_loss'] = ([f'{sum(len(text.encode()) for text in texts.values())} bytes of hand-written text']
+                             if any(texts.values()) else [])
+    if plan['dangling_links']:
+        plan['accepted_loss'].append(f"{len(plan['dangling_links'])} links left dangling")
+    if prepared is not None:
+        plan['changes'] = prepared['changes']
+        plan['prepared'] = prepared
+    return plan
+
+
+def merge_pages(vault, sources, into, plan_sha256, *, accept_text_loss=False):
+    """Publish the page part of a merge whose facts already moved; returns the knowledge commit.
+
+    The caller holds the coordinator lock. The sources hold no fact now, so they leave by
+    `apply_page_merges` in one publication that removes their files and carries the plan trailer.
+    """
+    vault = Path(vault).resolve()
+
+    def publish(locked):
+        (_recover_transaction if locked else recover_transaction)(vault)
+        registry = load_registry(vault)
+        config = Config.load(vault)
+        for source in sources:
+            removable_page(vault, registry, source, accept_text_loss=accept_text_loss)
+        result = apply_page_merges(registry, sources, into)
+        require_clean_baseline(vault, registry)
+        title = ('chore(knowledge): Merge ' + ', '.join(sources) + ' into ' + into + '\n\n'
+                 + MERGE_TRAILER + plan_sha256)
+        _commit_registry(vault, result, title, config.wiki, _wiki_locked=locked,
+                         _page_ops={'merge': {'sources': list(sources), 'into': into}},
+                         _force=True)
+        return git(config.knowledge_git_root, 'rev-parse', 'HEAD').strip()
+    return _with_publication_lock(vault, publish)
+
+
+MOVE_TRAILER = 'Kelmo-Move-Plan: '
+
+
+def _shows_subject(registry, entry):
+    """True when the page is a feature page or an action subject, or links to one: the pages that show
+    such a subject are fixed by controller enrollment, which no page command changes."""
+    subjects = {page['page_id'] for page in registry['pages'].values() if page['layout'] == 'feature'}
+    subjects |= {action['subject_id'] for action in registry['actions'].values()}
+    return entry['page_id'] in subjects or bool(subjects.intersection(entry['links']))
+
+
+def page_moves(registry, sources, project):
+    """Where each page of a move goes, as ({source: destination}, refusals); nothing is changed.
+
+    A page keeps its path below its project's directory. It moves with everything on it (facts,
+    narratives, hand-written text), so only a tie Kelmo cannot carry stops it: an enrollment by path,
+    a page that shows a feature or an action, a rule fact, a child left behind, a taken destination.
+    """
+    entries, moves, refused = registry['pages'], {}, []
+    sources = list(dict.fromkeys(sources))
+    named = isinstance(project, str) and pages.PROJECT.fullmatch(project)
+    home = pages.project_entry(registry, project) if named else None
+    if home is None or entries[home]['layout'] != 'project-map':
+        return {}, [(None, 'Project ' + str(project)[:120] + ' has no project map; open the project first.')]
+    people = person_targets(registry)
+    stones = removed_paths(registry)
+    for source in sources:
+        entry = entries.get(source)
+        if entry is None:
+            refused.append((source, 'Page ' + str(source)[:120] + ' is not registered.'))
+            continue
+        if entry['layout'] == 'project-map' or source in people:
+            refused.append((source, 'Page ' + source + ' is a project map or a person page and stays.'))
+            continue
+        origin = pages.project_of(source)
+        leaf = source[len(pages.project_directory(origin)) + 1:] if origin else source.rsplit('/', 1)[-1]
+        dest = pages.project_directory(project) + '/' + leaf
+        problems = []
+        if origin == project:
+            problems.append('is already in project ' + project)
+        elif (dest in entries or dest in stones or dest in moves.values()
+              or registry['redirects'].get(dest, entry['page_id']) != entry['page_id']):
+            problems.append('cannot move to ' + dest + ': that path is registered, removed or redirected')
+        if entry['repositories'] or _shows_subject(registry, entry):
+            problems.append('shows a feature, an action or a repository by enrollment; update that enrollment or '
+                            'drop the link first')
+        rules = sorted(key for key, fact in registry['facts'].items()
+                       if fact['target'] == source and (fact['protected'] or fact['mandatory']))
+        if rules:
+            problems.append('holds protected rules (' + ', '.join(rules[:5]) + '), which change only through a '
+                            'rule-change source')
+        if any(other['parent'] == source for name, other in entries.items() if name not in sources):
+            problems.append('has child pages outside this move; move them together')
+        refused += [(source, 'Page ' + source + ' ' + problem + '.') for problem in problems]
+        moves[source] = dest
+    return moves, refused
+
+
+def apply_page_moves(registry, sources, project):
+    """The only registry transform a move makes: pages change project and keep their identity.
+
+    Each entry is re-keyed with its page ID. A moved page hangs from its parent when the parent moves
+    too, else from the destination project's map, and the navigation links follow: the old parent and
+    the old project's map drop the page, the destination map lists it. Facts follow their page. The
+    old path redirects to the page, so a note that still names it arrives; a move back takes that redirect out again. Narratives that
+    depend on a moved fact become stale, as after any change of those facts.
+    """
+    moves, refused = page_moves(registry, sources, project)
+    if refused:
+        raise KelmoError('E_INPUT', refused[0][1])
+    result = copy.deepcopy(registry)
+    home = pages.project_entry(registry, project)
+    listed = result['pages'][home]['links']
+    for source, dest in moves.items():
+        entry = result['pages'].pop(source)
+        identity, origin = entry['page_id'], pages.project_of(source)
+        # The pages that list this one as theirs and stay behind: its parent and its old project's map.
+        holders = {entry['parent'], pages.project_entry(registry, origin) if origin else None} - {'', None} - moves.keys()
+        left = {registry['pages'][holder]['page_id'] for holder in holders}
+        entry['links'] = list(dict.fromkeys(registry['pages'][home]['page_id'] if link in left else link
+                                            for link in entry['links']))
+        for holder in sorted(holders):
+            if identity in result['pages'][holder]['links']:
+                result['pages'][holder]['links'].remove(identity)
+                if identity not in listed:
+                    listed.append(identity)
+        entry['parent'] = moves.get(entry['parent'], home if entry['parent'] else '')
+        if entry['layout'] == 'legacy' and source.startswith('life/') != dest.startswith('life/'):
+            entry['category'] = 'areas' if dest.startswith('life/') else 'projects'
+        result['pages'][dest] = entry
+        if result['redirects'].get(dest) == entry['page_id']:
+            del result['redirects'][dest]
+        result['redirects'][source] = entry['page_id']
+    sources = {dest: source for source, dest in moves.items()}
+    for target, entry in result['pages'].items():
+        if _content(entry) != _content(registry['pages'][sources.get(target, target)]):
+            entry['previous_revision'] = entry['revision']
+            entry['revision'] = entity_revision(entry)
+    for fact in result['facts'].values():
+        changed = [key for key in ('target', 'index_target') if fact.get(key) in moves]
+        for key in changed:
+            fact[key] = moves[fact[key]]
+        if changed:
+            fact['previous_revision'] = fact['revision']
+            fact['revision'] = entity_revision(fact)
+    _stale_narratives(result)
+    validate_registry(result)
+    return result, moves
+
+
+def _move_title(moves, project, plan_sha256):
+    return '\n'.join(['chore(knowledge): Move ' + (next(iter(moves)) if len(moves) == 1 else f'{len(moves)} pages')
+                      + ' to project ' + project, '',
+                      *(f'Moved {source} to {dest}' for source, dest in moves.items()), '',
+                      MOVE_TRAILER + plan_sha256])
+
+
+def move_plan(vault, sources, project, *, waiting=()):
+    """What one move would publish, with every refusal that stops it; nothing is written.
+
+    `plan_sha256` covers each page's identity and revision, its destination and the revision of every
+    fact that moves with it. Nothing is lost by a move, so a plan carries no accepted loss. The checks
+    are the ones the publication runs, up to the write.
+    """
+    vault = Path(vault).resolve()
+    config = Config.load(vault)
+    registry = load_registry(vault)
+    moves, problems = page_moves(registry, sources, project)
+    refused = [{'target': target, 'code': 'E_INPUT', 'message': message} for target, message in problems]
+    for operation, selected in sorted(waiting):
+        for target in sorted(set(selected).intersection(moves)):
+            refused.append({'target': target, 'code': 'E_CONFLICT', 'message': 'A waiting note selects page '
+                            + target + '; move it after that note is published.'})
+    for source in moves:
+        try:
+            _refuse_hot_selection(config, source)
+        except KelmoError as error:
+            refused.append({'target': source, 'code': error.code, 'message': str(error)})
+    base = {'project': project, 'moves': moves}
+    if refused:
+        return dict(base, refused=refused)
+    facts = {key: fact['revision'] for key, fact in sorted(registry['facts'].items())
+             if fact['target'] in moves or fact.get('index_target') in moves}
+    plan = dict(base, facts=sorted(facts), accepted_loss=[],
+                pages={source: {'page_id': registry['pages'][source]['page_id'],
+                                'revision': registry['pages'][source]['revision']} for source in moves})
+    plan['plan_sha256'] = digest(encoded({'project': project, 'moves': moves, 'pages': plan['pages'], 'facts': facts}))
+    try:
+        result, _ = apply_page_moves(registry, list(moves), project)
+        plan['stale_narratives'] = sorted(key for key, narrative in result['narratives'].items()
+                                          if narrative['state'] != registry['narratives'][key]['state'])
+        # Links other files keep to the old paths: the redirect answers a name, a relative link does not.
+        plan['links_to_old_paths'] = [list(row) for row in links.inbound(config.wiki, list(moves), registry)['hand_written']]
+        require_clean_baseline(vault, result, previous=registry)
+        _commit_registry(vault, result, _move_title(moves, project, plan['plan_sha256']), config.wiki,
+                         _page_ops={'move': {'sources': list(moves), 'project': project}}, _dry=True)
+    except (KelmoError, ValueError, WikiProblem) as error:
+        return dict(base, refused=[{'target': None, 'code': getattr(error, 'code', 'E_CONFLICT'),
+                                    'message': str(error)}])
+    return plan
+
+
+def move_pages(vault, plan):
+    """Publish a reviewed move plan; returns the knowledge commit. The caller holds the coordinator lock
+    and has just computed `plan` under it. One publication re-keys the registry and moves the files."""
+    vault = Path(vault).resolve()
+
+    def publish(locked):
+        (_recover_transaction if locked else recover_transaction)(vault)
+        registry = load_registry(vault)
+        config = Config.load(vault)
+        result, moves = apply_page_moves(registry, list(plan['moves']), plan['project'])
+        require_clean_baseline(vault, result, previous=registry)
+        _commit_registry(vault, result, _move_title(moves, plan['project'], plan['plan_sha256']), config.wiki,
+                         _wiki_locked=locked,
+                         _page_ops={'move': {'sources': list(moves), 'project': plan['project']}})
+        return git(config.knowledge_git_root, 'rev-parse', 'HEAD').strip()
+    return _with_publication_lock(vault, publish)
 
 
 def publish_project_map(vault, project):

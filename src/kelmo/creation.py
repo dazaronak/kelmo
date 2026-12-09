@@ -238,6 +238,16 @@ WORK_SLUG = re.compile(r'[a-z0-9][a-z0-9-]{2,80}')
 _FRONTMATTER_PRIORITY = re.compile(r'\A---\n(?:.*\n)*?priority:[ \t]*["\']?(H[123])["\']?[ \t]*\n(?:.*\n)*?---(?:\n|\Z)')
 
 
+def merge_file(args, read_source):
+    """The JSON merge file `kelmo merge --file` names, parsed; None when the command only lists the facts."""
+    if not args.file:
+        return None
+    try:
+        return json.loads(read_source(args.file)[0])
+    except ValueError as error:
+        raise KelmoError('E_INPUT', 'The merge file is not valid JSON.') from error
+
+
 def requested_work(args, content=None):
     """The `--new-work SLUG --title … [--summary …] [--priority …]` arguments as one request field, or None.
 

@@ -482,6 +482,30 @@ def build_parser(version):
     remove.add_argument('--plan-sha256', dest='plan_sha256', metavar='PLAN_SHA256',
                         help='The plan_sha256 the preview printed for exactly these pages and flags')
     remove.add_argument('--idempotency-key', help='Shared clients: reuse this key when retrying the same request')
+    merge = command('merge', 'Merge pages of one project into one page; you write the merged facts.')
+    merge.add_argument('sources', nargs='+', metavar='PAGE', help='Pages that leave, e.g. projects/demo/old-notes.md')
+    merge.add_argument('--into', required=True, metavar='PAGE', help='The page of the same project that stays')
+    merge.add_argument('--file', metavar='MERGE_FILE',
+                       help='JSON merge file: every fact that stays with its text, every folded fact with the '
+                            'fact it joins, and your attestation. Without it the facts to account for are shown')
+    merge.add_argument('--accept-text-loss', action='store_true',
+                       help='Accept the loss of the hand-written text of the pages that leave')
+    merge.add_argument('--accept-dangling-links', action='store_true',
+                       help='Accept that hand-written text of other files keeps links to a page that leaves')
+    merge.add_argument('--apply', action='store_true',
+                       help='Publish the reviewed plan; needs --file and --plan-sha256')
+    merge.add_argument('--plan-sha256', dest='plan_sha256', metavar='PLAN_SHA256',
+                       help='The plan_sha256 the preview printed for exactly these pages, flags and file')
+    merge.add_argument('--idempotency-key', help='Shared clients: reuse this key when retrying the same request')
+    move = command('move', 'Move registered pages into another project; the old paths redirect to them.')
+    move.add_argument('sources', nargs='+', metavar='PAGE', help='Wiki path, e.g. projects/demo/setup-notes.md')
+    move.add_argument('--to-project', dest='to_project', required=True, metavar='PROJECT',
+                      help='The project the pages move into; it must have a project map')
+    move.add_argument('--apply', action='store_true',
+                      help='Publish the reviewed plan; needs --plan-sha256. Without it only the plan is shown')
+    move.add_argument('--plan-sha256', dest='plan_sha256', metavar='PLAN_SHA256',
+                      help='The plan_sha256 the preview printed for exactly these pages and project')
+    move.add_argument('--idempotency-key', help='Shared clients: reuse this key when retrying the same request')
     command('status', 'Show achieved stages and pending operations.')
     command('doctor', 'Check local archive and wiki consistency; not deployment parity.')
     trace = command('trace', 'Show the stage history of one operation.')

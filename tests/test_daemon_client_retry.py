@@ -256,6 +256,7 @@ def test_a_cli_call_its_caller_marks_safe_to_resend_is_sent_again_after_a_cut(da
     # A removal is a write whichever way it is called; its plan hash, not a resend, makes a retry safe.
     (['remove', 'projects/p/x.md'], False),
     (['remove', 'projects/p/x.md', '--apply', '--plan-sha256', '0' * 64, '--idempotency-key', 'k-1'], False),
+    (['merge', 'projects/p/x.md', '--into', 'projects/p/y.md'], False),
 ])
 def test_the_cli_lets_a_read_or_a_keyed_write_be_sent_again(tmp_path, monkeypatch, argv, resend):
     """A command that changes nothing, or a write whose own key the server settles once, may go again after a
