@@ -6,6 +6,8 @@ entry here.
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-10
+
 ### Added
 
 - `kelmo mark` changes page status, page priority and fact links by command, without the editor's
