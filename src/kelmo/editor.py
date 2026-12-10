@@ -19,6 +19,7 @@ import re
 import sqlite3
 import time
 import uuid
+from collections import Counter
 from pathlib import Path
 
 from . import conversation, coverage, fact_checks, outcomes, quota
@@ -395,12 +396,24 @@ def _link_texts(inline):
                 parts.append(child.content)
 
 
-def _navigation(inline):
-    """Page navigation as the file contract counts it: wikilinks and scheme-less, non-anchor links."""
+def _wikilinks(inline):
+    """The wikilink targets of parsed inline tokens, as the file contract's parser reads them."""
+    return Counter(child.content for token in inline for child in token.children or [] if child.type == 'wikilink')
+
+
+def _navigation(inline, kept=None):
+    """Page navigation as the file contract counts it: wikilinks and scheme-less, non-anchor links.
+
+    `kept` counts the wikilinks a fact's stored text already carries: a changed text may keep them,
+    each at most as often as before, but never adds one."""
     from urllib.parse import urlsplit
+    kept = Counter(kept or ())
     for token in inline:
         for child in token.children or []:
             if child.type == 'wikilink':
+                if kept[child.content] > 0:
+                    kept[child.content] -= 1
+                    continue
                 return True
             if child.type == 'link_open':
                 href = child.attrGet('href') or ''
@@ -422,7 +435,7 @@ def _publisher_table(tokens):
     return any(row in PUBLISHER_TABLES for row in header)
 
 
-def unsafe_text(text):
+def unsafe_text(text, kept=None):
     """Why semantic text would impersonate a publisher projection, or None for safe Markdown.
 
     The publisher labels are refused in the raw text and in the rendered text, link and image text
@@ -444,7 +457,7 @@ def unsafe_text(text):
     if (PUBLISHER_LABEL.search('\n'.join(file_contract._visible_lines(tokens)))
             or any(LABEL_TEXT.match(value) for value in _link_texts(inline))):
         return 'a publisher identity or status label'
-    if _navigation(inline):
+    if _navigation(inline, kept):
         return 'a page link (navigation comes only from registered page links)'
     if _publisher_table(tokens):
         return 'a publisher evidence or action table'
@@ -453,8 +466,13 @@ def unsafe_text(text):
     return None
 
 
-def _plain(item, name, label):
-    reason = unsafe_text(item[name])
+def _stored_links(text):
+    from .wiki import file_contract
+    return _wikilinks(token for token in file_contract._markdown().parse(text) if token.type == 'inline')
+
+
+def _plain(item, name, label, kept=None):
+    reason = unsafe_text(item[name], kept)
     if reason is not None:
         raise ProposalError(label + ' ' + name + ' carries ' + reason + '; write plain Markdown instead')
 
@@ -693,7 +711,9 @@ def normalize(result, scope, registry, *, rule_change, project, enrollment=None,
         if prior is not None and not authority(owner) and _guarded(prior, person):
             raise ProposalError('fact ' + key + ' is a protected rule or person fact; ordinary editing keeps '
                                 'its text, status, conditions and mandatory delivery')
-        _plain(item, 'text', 'fact ' + key)
+        # Text a fact already has is not new, and links it already has may stay; it never gains one.
+        if prior is None or item['text'] != prior['text']:
+            _plain(item, 'text', 'fact ' + key, _stored_links(prior['text']) if prior is not None else None)
         within('facts', owner)
         facts.append(dict(item))
     proposed = {item['fact_key'] for item in facts}

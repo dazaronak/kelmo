@@ -497,6 +497,25 @@ def build_parser(version):
     merge.add_argument('--plan-sha256', dest='plan_sha256', metavar='PLAN_SHA256',
                        help='The plan_sha256 the preview printed for exactly these pages, flags and file')
     merge.add_argument('--idempotency-key', help='Shared clients: reuse this key when retrying the same request')
+    merge.add_argument('--as-client', dest='as_client', metavar='CLIENT',
+                       help='On the server host: apply as this enrolled requester client (the merge note needs an '
+                            'origin)')
+    mark = command('mark', 'Change page status, page priority or fact links by command; the editor runs no model.')
+    mark.add_argument('targets', nargs='*', metavar='PAGE', help='Work pages, e.g. projects/demo/old-task.md')
+    mark.add_argument('--fact', action='append', dest='facts', default=[], metavar='KEY',
+                      help='Change only this fact; repeat for several (needs --status)')
+    mark.add_argument('--status', choices=('shipped', 'retired', 'active', 'backlog', 'in-progress'),
+                      help='Pages: every open fact gets shipped or retired. Facts: the new status')
+    mark.add_argument('--priority', choices=('H1', 'H2', 'H3', 'none'), help='Set or clear the pages\' priority')
+    mark.add_argument('--unlink', action='append', default=[], metavar='PATH',
+                      help='Unregistered file: drop the link markup of every fact that links it; repeat for several')
+    mark.add_argument('--reason', required=True, help='Why: kept in the evidence note of every change')
+    mark.add_argument('--apply', action='store_true',
+                      help='Publish the reviewed plan; needs --plan-sha256. Without it only the plan is shown')
+    mark.add_argument('--plan-sha256', dest='plan_sha256', metavar='PLAN_SHA256',
+                      help='The plan_sha256 the preview printed for exactly these arguments')
+    mark.add_argument('--as-client', dest='as_client', metavar='CLIENT',
+                      help='On the server host: apply as this enrolled requester client')
     move = command('move', 'Move registered pages into another project; the old paths redirect to them.')
     move.add_argument('sources', nargs='+', metavar='PAGE', help='Wiki path, e.g. projects/demo/setup-notes.md')
     move.add_argument('--to-project', dest='to_project', required=True, metavar='PROJECT',

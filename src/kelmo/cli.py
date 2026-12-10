@@ -105,7 +105,7 @@ def shared_opener(root, profile_path):
 # and the operator verbs move with their phases.
 DAEMON_COMMANDS = frozenset({'status', 'trace', 'logs', 'show', 'forget', 'list', 'search', 'graph', 'pages',
                              'page', 'queue', 'add', 'promote', 'create', 'reconcile', 'register', 'remove', 'move',
-                             'merge', 'tool', 'context', 'resolution', 'worker', 'dream', 'client'})
+                             'merge', 'mark', 'tool', 'context', 'resolution', 'worker', 'dream', 'client'})
 STDIN_COMMANDS = frozenset({'tool', 'resolution'})
 # What a state core lends to a command it runs for the CLI (`state.cli`): its Service, and the command's
 # sources and standard input as the CLI sent them.
@@ -227,7 +227,8 @@ def through_daemon(args, argv, launcher):
     resend = served_while_fenced(args) or (args.command in KEY_SETTLED_COMMANDS
                                            and bool(getattr(args, 'idempotency_key', None)))
     return daemon_client.call(root, op, body, path=path, resend=resend,
-                              seconds=WAIT_CALL_SECONDS if getattr(args, 'wait', False) else 60.0)
+                              seconds=WAIT_CALL_SECONDS if getattr(args, 'wait', False) or (
+                                  args.command == 'mark' and args.apply) else 60.0)
 
 
 # Commands whose `state.cli` handler hands `--idempotency-key` to the service, which settles the key once: sent
@@ -666,12 +667,23 @@ def dispatch(args, commands):
         if args.command == 'move':
             return service.move_pages(args.sources, args.to_project, apply=args.apply,
                                       plan_sha256=args.plan_sha256)
+        if getattr(args, 'as_client', None):
+            raise KelmoError('E_INPUT', '--as-client applies only on a server host, through its running daemon.')
+        if (args.command in ('merge', 'mark') and args.apply and getattr(service, 'origin', True) is None
+                and (args.command == 'mark' or args.file)):
+            raise KelmoError('E_ORIGIN', f'On the server host `kelmo {args.command} --apply` archives an evidence '
+                                         'note, which needs an origin: add --as-client CLIENT, an enrolled '
+                                         'requester client of the server profile.')
         if args.command == 'merge':
             from .creation import merge_file
             return service.merge_pages(args.sources, args.into, merge_file=merge_file(args, read_source),
                                        apply=args.apply, plan_sha256=args.plan_sha256,
                                        accept_text_loss=args.accept_text_loss,
                                        accept_dangling_links=args.accept_dangling_links)
+        if args.command == 'mark':
+            return service.mark_pages(args.targets, facts=args.facts, status=args.status, priority=args.priority,
+                                      unlink=args.unlink, reason=args.reason, apply=args.apply,
+                                      plan_sha256=args.plan_sha256)
         if args.command == 'tool':
             from .mcp import compat
             raw = read_input(EXECUTOR_INPUT_LIMIT + 1)

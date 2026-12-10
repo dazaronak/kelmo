@@ -6,7 +6,30 @@ entry here.
 
 ## [Unreleased]
 
+### Added
+
+- `kelmo mark` changes page status, page priority and fact links by command, without the editor's
+  model and without a note in its queue. `PAGE... --status shipped|retired` closes every open fact of
+  a work page, so the page leaves WIP and Backlog; `--fact KEY... --status STATUS` changes single facts;
+  `PAGE... --priority H1|H2|H3|none` sets the priority; `--unlink PATH...` drops the link markup of
+  the facts that link an unregistered file, so `kelmo remove` can take it. Before, each of these was a
+  note that waited for the editor and cost a model call.
+- The preview lists every change, what is skipped (protected rules, person facts, unresolved evidence)
+  and a `plan_sha256`. With `--unlink` it also lists the files no fact links to any more
+  (`ready_for_remove`) and those that hand-written text still links to
+  (`ready_with_dangling_links`, which `kelmo remove` takes only with `--accept-dangling-links`).
+  `--apply --plan-sha256` publishes in chunks of at most 30 facts and 10 page
+  changes, each archived as an evidence note with the reason and the prior values; a retry finishes
+  the same plan from those notes.
+- `--as-client CLIENT` for `kelmo merge --apply` and `kelmo mark --apply` on the server host. A merge
+  with a merge file failed there with `E_ORIGIN`, because the host's daemon has no origin to archive
+  the merge note with; the operator now names an enrolled requester client.
+
 ### Changed
+
+- A fact change may keep the wikilinks its stored text already has, never add one, and a change that
+  leaves the text as it was is not checked again. Before, any change to a fact whose text carried a
+  `[[link]]` was refused, a status change included, so such facts could not be closed.
 
 - `kelmo move` and `kelmo merge` take feature pages and pages that link to one. Before, both refused
   them, so no work page could change project or join another page. A moved feature page keeps its page

@@ -671,6 +671,102 @@ class Service:
         result = {key: value for key, value in (current or {}).items() if key != 'prepared'}
         return dict(result, applied=True, commit=commit, plan_sha256=plan_sha256)
 
+    def mark_pages(self, targets=(), *, facts=(), status=None, priority=None, unlink=(), reason='', apply=False,
+                   plan_sha256=None):
+        """Change page status, page priority or fact links by command, in reviewed chunks, without a model.
+
+        Without `apply` this reports the plan: every fact and page change, what is skipped and why, the
+        chunks and the `plan_sha256`. With `apply` and that hash each chunk becomes an archived evidence note
+        (the reason, the plan hash, the exact changes and the prior values) and is published through the
+        declared path. A retry reads the chunks back from the notes it already captured, so a crash or a lost
+        answer finishes the same plan; the first refusal stops the apply and says to preview again.
+        """
+        from .wiki import marking
+        texts = [*targets, *facts, *unlink]
+        forms = sum(bool(value) for value in (targets, facts, unlink))
+        if (forms != 1 or len(texts) > 100 or not all(isinstance(text, str) and text.strip() for text in texts)
+                or (status is None and priority is None and not unlink)
+                or (unlink and (status is not None or priority is not None))
+                or (facts and (status is None or priority is not None))
+                or (status is not None and status not in engine.STATUSES)
+                or (targets and status is not None and status not in ('shipped', 'retired'))
+                or not isinstance(reason, str) or not reason.strip() or type(apply) is not bool):
+            raise KelmoError('E_INPUT', 'Mark 1-100 pages (--status shipped|retired and/or --priority), facts '
+                                       '(--fact with --status) or unregistered files (--unlink), with a --reason.')
+        _check_plan_hash(plan_sha256)
+        if apply != (plan_sha256 is not None):
+            raise KelmoError('E_INPUT', 'Apply a mark with both --apply and --plan-sha256 PLAN_SHA256, the value '
+                                       'its preview printed; without them the command only previews.')
+        targets, unlink = _wiki_paths(targets) if targets else [], _wiki_paths(unlink) if unlink else []
+
+        def plan():
+            return marking.mark_plan(self.root, self.config.wiki, targets=targets, facts=list(facts), status=status,
+                                     priority=priority, unlink=unlink, reason=reason,
+                                     waiting=self._waiting_targets())
+
+        if not apply:
+            current = plan()
+            if 'plan_sha256' in current:
+                current['apply_command'] = 'kelmo mark … --apply --plan-sha256 ' + current['plan_sha256']
+            return dict(current, applied=False)
+        self.archive_api.assert_writer()
+
+        def reviewed():
+            current = plan()
+            if current['refused']:
+                _refuse([{'target': None, 'code': 'E_INPUT', 'message': text} for text in current['refused']])
+            if current['plan_sha256'] != plan_sha256:
+                raise KelmoError('E_CONFLICT', 'The mark plan changed since its preview; run the preview again '
+                                              'and apply the plan_sha256 it prints.')
+            return current['chunks']
+
+        def captured(index):
+            prior = self.journal.operation_for_request_key(self.capture_request_key(f'mark-{plan_sha256}-{index}'))
+            return None if prior is None else self.journal.get(prior)
+
+        first = captured(0)
+        if first is None:
+            chunks = reviewed()
+        else:
+            held = marking.chunk_of(self.source_path(first).read_text(encoding='utf-8'))
+            chunks = [None] * held['count']
+        operations = []
+        for index in range(len(chunks)):
+            key = f'mark-{plan_sha256}-{index}'
+            operation = captured(index)
+            if operation is not None:
+                chunks[index] = marking.chunk_of(self.source_path(operation).read_text(encoding='utf-8'))['chunk']
+            else:
+                # Notes are all captured before any chunk publishes, so the plan still has its reviewed hash.
+                if chunks[index] is None:
+                    chunks = [mine if mine is not None else fresh for mine, fresh in zip(chunks, reviewed())]
+                operation = self.capture(marking.note(reason, plan_sha256, index, len(chunks), chunks[index]),
+                                         f'mark-{plan_sha256[:12]}-{index}.md', role='lead', intent='archive',
+                                         idempotency_key=key)
+            if operation['durable_stage'] != 'archived':
+                operation = self.run(operation['id'])
+            if operation['durable_stage'] != 'archived' or not operation['archive_id']:
+                raise KelmoError('E_ARCHIVE', f'Evidence note {index + 1} could not be archived; nothing more was '
+                                             'published.')
+            operations.append(operation['id'])
+        published = []
+        for index, chunk in enumerate(chunks):
+            changes, checks, page_items = marking.proposal(chunk)
+            try:
+                result = self.propose_archived_note(operations[index], changes, checks,
+                                                    f'mark:{plan_sha256}:{index}', page_changes=page_items)
+            except KelmoError as error:
+                raise KelmoError(error.code, f'Chunk {index + 1} of {len(chunks)} was refused after {len(published)} '
+                                             f'published: {error}. Run the preview again: it leaves out what is '
+                                             'done.') from error
+            if not (result['applied'] or result['replayed'] or result['outcome'] == 'unchanged'):
+                raise KelmoError('E_FORGOTTEN', f'Evidence note {index + 1} was forgotten; chunks after '
+                                               f'{len(published)} were not published.')
+            published.append(index)
+        return {'applied': True, 'plan_sha256': plan_sha256, 'chunks': len(chunks),
+                'facts': sum(len(chunk['facts']) for chunk in chunks),
+                'pages': sum(len(chunk['pages']) for chunk in chunks)}
+
     def capture_source(self, source, origin, idempotency_key, *, compat=None):
         """Capture an unchanged typed source from an issued controller principal.
 
@@ -914,13 +1010,14 @@ class Service:
         shared = self._snapshot_graph('read', {'entity_id': entity_id})
         return shared if shared is not None else Graph(self).read(entity_id)
 
-    def propose_archived_note(self, operation_id, changes, checks, application_id):
+    def propose_archived_note(self, operation_id, changes, checks, application_id, page_changes=()):
         """Apply a session's checked candidate facts to the wiki, from its archived whole note.
 
         The registry has one semantic writer, the scoped editor: the saved proposal answers the
         editor as declared changes (no model call), and the editor's own receipts gate, ownership guard,
         baseline check and publication apply. The worker lock is released before the editor runs, because
-        the editor takes that same lock.
+        the editor takes that same lock. `page_changes` (title, summary or priority against a page revision)
+        join the same proposal, and their pages join its scope.
         """
         from .resolution import worker_lock
         with worker_lock(self):
@@ -938,7 +1035,7 @@ class Service:
                 if started is not None and started['state'] == 'open':
                     self.journal.refuse_open_semantic(operation_id, 'E_FORGOTTEN',
                                                       'The note was forgotten before its publication started.')
-                return {'applied': False, 'replayed': False}
+                return {'applied': False, 'replayed': False, 'outcome': None}
             source = self.source_path(operation).read_bytes().decode('utf-8')
             archived = self.archive_record(operation['archive_id'], operation_id=operation_id)
             if engine.digest(source) != operation['source_hash'] or archived['content'] != source:
@@ -951,9 +1048,20 @@ class Service:
                 engine.validate_changes(changes)
                 body = ('```wiki-changes\n' + json.dumps(changes) + '\n```\n```fact-checks\n'
                         + json.dumps(checks) + '\n```\n')
-                request = promotion.declared_request(registry, body, None)
+                if changes or not page_changes:
+                    request = promotion.declared_request(registry, body, None)
+                else:
+                    from .wiki import pages as wiki_pages
+                    request = {'project': wiki_pages.project_of(page_changes[0]['target']), 'selected': [],
+                               'rule_change': False, 'proposal': {'facts': [], 'fact_checks': []}}
             except (ValueError, engine.Conflict, KelmoError) as error:
                 raise KelmoError('E_PROPOSAL', 'Session proposal is invalid or stale: ' + str(error)) from error
+            if page_changes:
+                request['proposal']['pages'] = [dict(item) for item in page_changes]
+                request['selected'] = list(dict.fromkeys(
+                    request['selected'] + [item['target'] for item in page_changes]))
+                proposal_hash = engine.digest(engine.encoded({'changes': changes, 'checks': checks,
+                                                              'pages': request['proposal']['pages']}))
         return self._publish_session_proposal(operation_id, request, application_id, proposal_hash)
 
     def _publish_session_proposal(self, operation_id, request, application_id, proposal_hash):
@@ -971,7 +1079,7 @@ class Service:
                                    executor=promotion.DeclaredChanges(request['proposal']),
                                    budget_tokens=promotion.BUDGET_TOKENS, rule_change=False,
                                    contexts=self.context_bindings, proposal_digest=proposal_hash)
-        return {'applied': receipt.outcome == 'published', 'replayed': replayed}
+        return {'applied': receipt.outcome == 'published', 'replayed': replayed, 'outcome': receipt.outcome}
 
     def source_path(self, operation):
         """Resolve durable source identity only inside the currently selected vault."""
