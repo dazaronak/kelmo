@@ -145,7 +145,38 @@ def spelled_links(text, targets, registry=None):
             if _spells(name, spellings)]
 
 
-def inbound(wiki_root, targets, registry=None):
+def snapshot(wiki_root):
+    """Every Markdown file of the wiki as bytes, by wiki-relative path, as the link checks read them."""
+    root = Path(wiki_root).resolve()
+    files = sorted(p for p in root.glob('**/*.md') if p.is_file() and _within_root(p, root))
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in files}
+
+
+def fact_links(wiki_root, targets, facts):
+    """The wikilinks registered facts spell to `targets`, as a link check of their rendered pages reads them.
+
+    A fact's text renders on its `target` page and, when it has one, on its `index_target` page, and a link
+    resolves from the page it stands on, so both are asked. Returns {fact_key: [(start, end, name, sole, hit)]}
+    for every link that resolves to a target from either page: `hit` is the set of targets it reaches, and
+    `sole` is False when the name also resolves to a page that is not a target (ambiguous: rewriting it would
+    drop a live link). Raises ValueError when
+    some page's metadata is broken and a name cannot be resolved without it."""
+    targets = set(targets)
+    index = LinkIndex(snapshot(wiki_root))
+    found = {}
+    for key, fact in facts.items():
+        sources = [fact['target']] + ([fact['index_target']] if fact.get('index_target') else [])
+        for match in WIKILINK.finditer(fact['text']):
+            name = match.group(1).strip()
+            resolved = [set(index.resolve(name, source)) for source in sources]
+            hit = set().union(*(targets & candidates for candidates in resolved))
+            if hit:
+                sole = all(candidates <= targets for candidates in resolved if targets & candidates)
+                found.setdefault(key, []).append((match.start(), match.end(), name, sole, hit))
+    return found
+
+
+def inbound(wiki_root, targets, registry=None, contents=None):
     """Links to any of `targets` from other wiki files, split by who owns the linking text.
 
     `managed` are `[[wikilinks]]` inside a kb region: text of registered facts, which only a note can
@@ -157,11 +188,10 @@ def inbound(wiki_root, targets, registry=None):
     with broken metadata is read like any other. When the alias index cannot resolve a name because
     some file has broken metadata, the name counts as a link to a target it could spell: the target's
     path, its last segment, its page ID or a registered alias. That errs toward reporting a link.
+    `contents` is a `snapshot` already taken, for several calls over one unchanged wiki.
     """
-    root = Path(wiki_root).resolve()
     targets = set(targets)
-    files = sorted(p for p in root.glob('**/*.md') if p.is_file() and _within_root(p, root))
-    contents = {p.relative_to(root).as_posix(): p.read_bytes() for p in files}
+    contents = snapshot(wiki_root) if contents is None else contents
     index = LinkIndex(contents)
     spellings = {target: _names(target, registry) for target in targets}
     managed, hand_written = [], []

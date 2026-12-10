@@ -218,6 +218,45 @@ An apply that is sent twice, as after a lost answer, answers as applied with the
 same commit. A path that names no file is refused as a mistake; a page removed
 earlier is reported as already removed.
 
+Page status, page priority and fact links change by command with `kelmo mark`.
+The editor takes no part, and no note waits in its queue:
+
+- `kelmo mark PAGE... --status shipped|retired` closes every open fact of the
+  work pages, so they leave WIP and Backlog.
+- `kelmo mark --fact KEY... --status STATUS` changes only the named facts.
+- `kelmo mark PAGE... --priority H1|H2|H3|none` sets or clears the priority.
+- `kelmo mark --unlink PATH...` drops the link markup of every fact that links an
+  unregistered file (`[[a/b|label]]` becomes `label`, `[[a/b]]` becomes `b`), so
+  `kelmo remove` can take the file. A link that also names another page is
+  ambiguous; it stays, and its path is not listed as ready for removal. A path
+  that hand-written text still links to is listed with those links under
+  `ready_with_dangling_links`: `kelmo remove` takes it with
+  `--accept-dangling-links`. Links inside code spans count like any other,
+  because `kelmo remove` counts them too.
+
+Every form needs `--reason`. Without `--apply` the command previews: every fact
+and page change, what is skipped and why, and a `plan_sha256`. A protected rule,
+a person fact or page, and a fact with unresolved evidence are skipped and
+listed; they change through a note. `--apply --plan-sha256 PLAN_SHA256`
+publishes the plan in chunks the editor accepts in one declared proposal (at
+most 30 facts and 10 page changes, one project each). Each chunk is archived as
+an evidence note with the reason, the plan hash, the exact changes and the
+prior values, and every changed fact cites it. A retry reads the chunks back
+from the notes it already captured, so a crash or a lost answer finishes the
+same plan. The first refusal stops the apply; a new preview leaves out what is
+done. `kelmo mark` runs on the server host, not through a shared client.
+
+A fact change keeps the wikilinks its stored text already has, each at most as
+often as before, and never adds one; a change that leaves the text as it was
+is not checked again. This holds for every proposal, a model's included.
+
+On a server host, a command that archives a note has no origin of its own, so
+`kelmo merge --file ... --apply` and `kelmo mark --apply` take
+`--as-client CLIENT`: an enrolled requester client in whose name the note is
+captured. A client that the profile on disk no longer enrolls, or one without
+requester authority, is refused. Without the option these applies refuse up
+front and say so; previews need nothing.
+
 From a shared client, any enrolled client may read the plan. A client with
 requester authority may apply a plan that accepts no loss, which means empty
 registered pages and neither flag. A plan that accepts a loss is applied on the

@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -411,18 +411,53 @@ class StateCore:
         # is answered while a job holds the baton. Any other runs on this handler thread holding the baton: a
         # `--wait` that reaches a model call lets go of the baton for it, and everyone else is served meanwhile.
         storage = self.storage
+        argv, origin = self._as_client(argv)
 
         @contextmanager
         def lease(reads_only):
             if reads_only:
                 yield Routed(storage)
             else:
-                with storage.baton.hold():
+                with storage.baton.hold(), (nullcontext() if origin is None
+                                            else storage.writer.requested_by(origin)):
                     yield storage.writer
         fenced = self.jobs._fenced()
         result = run_borrowed(None, argv, {name: tuple(pair) for name, pair in sources.items()}, stdin,
                               fenced=fenced, lease=lease)
         return json.loads(json.dumps(result, default=str))
+
+    def _as_client(self, argv):
+        """argv without `--as-client CLIENT`, and the origin it names: the operator applies a capturing command
+        as an enrolled requester client. The client must still be enrolled in the profile on disk; the origin
+        comes from the writer's own bindings, the only object its capture accepts."""
+        joined = [index for index, word in enumerate(argv) if word.startswith('--as-client=')]
+        if joined:
+            index = joined[0]
+            client, argv = argv[index].split('=', 1)[1], argv[:index] + argv[index + 1:]
+        elif '--as-client' in argv:
+            index = argv.index('--as-client')
+            if index + 1 >= len(argv):
+                raise KelmoError('E_INPUT', '--as-client needs an enrolled client ID.')
+            client, argv = argv[index + 1], argv[:index] + argv[index + 2:]
+        else:
+            return argv, None
+        if self.profile is None:
+            raise KelmoError('E_INPUT', '--as-client applies only on a server host; this vault has no server profile.')
+        from ..server import ServerProfile
+        try:
+            current = ServerProfile.load(self.profile_path) if self.profile_path is not None else self.profile
+            current.bindings.origin(client)
+        except ValueError as error:
+            raise KelmoError('E_ORIGIN', f'Client {client} is not enrolled in the server profile.') from error
+        bindings = self.storage.writer.bindings
+        try:
+            if current is not self.profile:
+                bindings.narrow(client, current.bindings)
+            origin = bindings.origin(client)
+            bindings.require_requester(origin)
+        except ValueError as error:
+            raise KelmoError('E_ORIGIN', f'Client {client} has no requester authority.') from error
+        return argv, origin
 
     def handle_hook(self, context, body):
         """One native lifecycle event of a session on this machine (`kelmod hook`), served on the core's own

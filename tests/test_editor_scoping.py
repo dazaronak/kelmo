@@ -1409,7 +1409,7 @@ def test_broken_model_link_is_refused_before_a_prepared_intent(world, monkeypatc
     assert refusal.value.code == 'E_PROPOSAL' and world.service.journal.prepared_intents() == []
     # The managed-link audit on the projection refuses it even when the text gate is bypassed.
     original = module.unsafe_text
-    monkeypatch.setattr(module, 'unsafe_text', lambda text: None)
+    monkeypatch.setattr(module, 'unsafe_text', lambda text, kept=None: None)
     with pytest.raises(KelmoError) as audit:
         world.edit(source, Scripted(world.propose(facts=[world.change('app.export', text)])), key='audited')
     assert audit.value.code == 'E_PROPOSAL' and 'wiki links' in str(audit.value)
@@ -1429,7 +1429,7 @@ def test_a_poisoned_prepared_intent_is_refused_and_never_blocks_later_work(world
     clean = {'broken': [], 'ambiguous': []}
     originals = ((module, 'unsafe_text', module.unsafe_text), (links, 'audit_managed', links.audit_managed),
                  (engine, 'publish_semantic', engine.publish_semantic))
-    monkeypatch.setattr(module, 'unsafe_text', lambda text: None)
+    monkeypatch.setattr(module, 'unsafe_text', lambda text, kept=None: None)
     monkeypatch.setattr(links, 'audit_managed', lambda *args, **kwargs: dict(clean))
     monkeypatch.setattr(engine, 'publish_semantic', lambda *args: (_ for _ in ()).throw(RuntimeError('death')))
     with pytest.raises(RuntimeError):
