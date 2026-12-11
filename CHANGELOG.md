@@ -6,6 +6,8 @@ entry here.
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-11
+
 ### Added
 
 - The daemon tidies the session stores once a day, and no captured byte is lost. A session snapshot is
