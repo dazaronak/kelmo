@@ -1,6 +1,5 @@
 """Parse explicit wiki relationships using markdown-it source maps."""
 
-import copy
 import hashlib
 import posixpath
 import re
@@ -192,7 +191,14 @@ def parse_text(raw: str | bytes) -> dict:
             _PARSED[key] = known
             while len(_PARSED) > _PARSED_LIMIT:
                 _PARSED.popitem(last=False)
-    return copy.deepcopy(known)
+    return _copied(known)
+
+
+def _copied(parsed):
+    """A caller's own copy of a parse: scalars, a flat dict, and lists of strings or of flat link dicts."""
+    return {key: dict(value) if isinstance(value, dict)
+            else [dict(item) if isinstance(item, dict) else item for item in value] if isinstance(value, list)
+            else value for key, value in parsed.items()}
 
 
 def _parse_text(raw):

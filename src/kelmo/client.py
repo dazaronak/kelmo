@@ -1259,6 +1259,8 @@ class Busy(KelmoError):
 
 # How long a client that found a kelmo-client/1 server waits before it offers kelmo/2 again.
 LEGACY_RETRY_SECONDS = 300
+# How long a page command waits for the answer of the publication it asked for.
+PUBLICATION_SECONDS = 600
 # A read cut under it reconnects for at most this long, pausing 0.25 s, then doubling up to 2 s between tries.
 RECONNECT_SECONDS = 15.0
 RECONNECT_FIRST_PAUSE = 0.25
@@ -1383,25 +1385,26 @@ class SharedClient:
         """Seconds left before the active deadline, not capped by the profile timeout; None without one."""
         return None if self._deadline is None else max(0.0, self._deadline - time.monotonic())
 
-    def remaining(self):
-        """Seconds left before the active deadline (the profile timeout without one); refused at zero."""
+    def remaining(self, longest=None):
+        """Seconds left before the active deadline, at most `longest` (the profile timeout); refused at zero."""
+        longest = longest or self.profile.timeout_seconds
         if self._deadline is None:
-            return self.profile.timeout_seconds
+            return longest
         left = self._deadline - time.monotonic()
         if left <= 0:
             raise Unbound('E_TRANSPORT', 'The deadline passed before the shared kelmo server answered.')
-        return min(self.profile.timeout_seconds, left)
+        return min(longest, left)
 
     def _deadline_passed(self):
         """True once the active deadline has passed; never without one."""
         deadline = self._deadline
         return deadline is not None and time.monotonic() >= deadline
 
-    def _left_before_send(self):
+    def _left_before_send(self, longest=None):
         """Seconds left before the active deadline, read before any byte of a request is written: a deadline that
         already passed is `Late`, so a queued write keeps its attempts and its earlier refusal."""
         try:
-            return self.remaining()
+            return self.remaining(longest)
         except Unbound as error:
             raise Late(error.code, str(error)) from error
 
@@ -1477,8 +1480,9 @@ class SharedClient:
         finally:
             turn.release()
 
-    def _send(self, channel, op, args, key, *, server=None):
-        """One request: (True, result) or (False, error) for a reply bound to it; Unbound otherwise.
+    def _send(self, channel, op, args, key, *, server=None, longest=None):
+        """One request: (True, result) or (False, error) for a reply bound to it; Unbound otherwise. The answer
+        is waited for up to `longest` seconds (the profile timeout), never past the active deadline.
 
         Only a reply naming this request ID carries a server verdict, and its refusal must say whether it
         is retryable: that is the server's decision, never derived here from the request."""
@@ -1503,7 +1507,7 @@ class SharedClient:
         try:
             if getattr(channel, 'concurrent', False):
                 # Several threads share the channel: each request carries its own deadline.
-                reply = channel.request(frame, timeout=self._left_before_send())
+                reply = channel.request(frame, timeout=self._left_before_send(longest))
             else:
                 try:
                     with self._waiting_for(self._turn_for(channel), 'held the channel'):
@@ -1511,7 +1515,7 @@ class SharedClient:
                             raise Closed('E_TRANSPORT', 'The shared-memory channel was dropped before the request.')
                         try:
                             if isinstance(channel, StdioChannel):  # nothing written yet: the channel stays
-                                channel.timeout = self._left_before_send()
+                                channel.timeout = self._left_before_send(longest)
                             reply = channel.request(frame)
                         finally:
                             if getattr(channel, 'close_when_free', False):  # dropped while this request was on it
@@ -1696,13 +1700,20 @@ class SharedClient:
         refused.channel = channel  # SharedClient.call drops this channel, and only this one, before a resend
         raise refused
 
-    def write_through(self, op, args, key):
+    def write_through(self, op, args, key, *, longest=None):
         """A write that is sent now or refused: it never waits in the outbox. Whatever is already queued
         is delivered first, so this write cannot overtake an earlier one. With no connection nothing
-        is sent and the transport error is reported; a lost answer is settled by sending again."""
+        is sent and the transport error is reported; a lost answer is settled by sending again.
+
+        The answer is waited for up to `longest` seconds (the profile timeout): a page command publishes before
+        it answers, which takes minutes on a large wiki. Over a channel that carries several requests at once
+        the client is free for others meanwhile."""
         with self._lock:
             self.flush()
-            ok, value = self._send(self._connect(), op, args, key)
+            channel = self._connect()
+            reply = (None if getattr(channel, 'concurrent', False)
+                     else self._send(channel, op, args, key, longest=longest))
+        ok, value = reply or self._send(channel, op, args, key, longest=longest)
         if ok:
             return value
         raise KelmoError(value['code'], value['message'])
@@ -1717,9 +1728,23 @@ class SharedClient:
         except KelmoError as error:
             raise KelmoError('E_INPUT', 'This request does not fit one bounded frame; it was not queued.') from error
         with self._lock:
-            self.outbox.enqueue(op, args, key)
+            sent = self.outbox.enqueue(op, args, key)
             self.flush()
-            return self._entry_result(self.outbox.get(key))
+            result = self._entry_result(self.outbox.get(key))
+        if op == 'create' and sent['state'] == 'delivered':
+            self._refuse_withdrawn(result['operation']['id'])
+        return result
+
+    def _refuse_withdrawn(self, operation_id):
+        """Refuse a note the outbox answers as accepted when it was cancelled or forgotten since. The server knows;
+        out of its reach, the stored answer stands."""
+        from .service import WITHDRAWN
+        try:
+            trace = self.call('trace', {'operation_id': operation_id})
+        except KelmoError:
+            return
+        if trace['operation']['state'] == 'withdrawn':
+            raise KelmoError('E_STATE', WITHDRAWN)
 
     @contextmanager
     def _flush_lock(self):
@@ -2348,9 +2373,9 @@ class ClientService:
                                   _caller_key(idempotency_key, self.client) or digest(canonical(['register', args])))
 
     def remove_pages(self, targets, *, apply=False, plan_sha256=None, accept_dangling_links=False,
-                     accept_text_loss=False, idempotency_key=None):
+                     accept_text_loss=False, archive_text=False, idempotency_key=None):
         args = {'targets': list(targets), 'accept_dangling_links': accept_dangling_links,
-                'accept_text_loss': accept_text_loss}
+                'accept_text_loss': accept_text_loss, **({'archive_text': True} if archive_text else {})}
         if not apply and plan_sha256 is None:
             return self.client.call('remove_preview', args)
         if not apply or plan_sha256 is None:
@@ -2360,7 +2385,8 @@ class ClientService:
         # Sent now or not at all: a removal never waits in the outbox to run hours later. The server
         # recognises a plan it already published, so a retry needs no stable key of its own.
         return self.client.write_through('remove', args,
-                                         _caller_key(idempotency_key, self.client) or uuid.uuid4().hex)
+                                         _caller_key(idempotency_key, self.client) or uuid.uuid4().hex,
+                                         longest=PUBLICATION_SECONDS)
 
     def move_pages(self, sources, project, *, apply=False, plan_sha256=None, idempotency_key=None):
         args = {'sources': list(sources), 'project': project}
@@ -2371,7 +2397,8 @@ class ClientService:
                                        'value its preview printed; without them the command only previews.')
         # Sent now or not at all, as a removal is; the server recognises a plan it already published.
         return self.client.write_through('move', dict(args, plan_sha256=plan_sha256),
-                                         _caller_key(idempotency_key, self.client) or uuid.uuid4().hex)
+                                         _caller_key(idempotency_key, self.client) or uuid.uuid4().hex,
+                                         longest=PUBLICATION_SECONDS)
 
     def merge_pages(self, sources, into, *, merge_file=None, apply=False, plan_sha256=None,
                     accept_text_loss=False, accept_dangling_links=False, idempotency_key=None):
@@ -2385,7 +2412,8 @@ class ClientService:
         args['plan_sha256'] = plan_sha256
         # Sent now or not at all, as a removal is: the server finishes a merge it already began.
         return self.client.write_through('merge', args,
-                                         _caller_key(idempotency_key, self.client) or uuid.uuid4().hex)
+                                         _caller_key(idempotency_key, self.client) or uuid.uuid4().hex,
+                                         longest=PUBLICATION_SECONDS)
 
     def page_index(self, projects=None):
         return self.client.call('pages', {'projects': projects})
@@ -2427,6 +2455,11 @@ class ClientService:
     def retry(self, operation_id):
         """`queue retry`: one repair request, queued and delivered like any write, scoped to this client."""
         return self.client.submit('retry', {'operation_id': operation_id}, uuid.uuid4().hex)
+
+    def cancel_notes(self, operation_ids, *, reason):
+        # Sent now or not at all: a cancellation that waits in the outbox would meet a note already published.
+        return self.client.write_through('cancel', {'operation_ids': list(operation_ids), 'reason': reason},
+                                         uuid.uuid4().hex)
 
     def apply_action(self, update, idempotency_key):
         from .contracts import ActionUpdate
@@ -2675,7 +2708,7 @@ def dispatch(root, args, read_source, client=None):
         if command == 'remove':
             return service.remove_pages(args.targets, apply=args.apply, plan_sha256=args.plan_sha256,
                                         accept_dangling_links=args.accept_dangling_links,
-                                        accept_text_loss=args.accept_text_loss,
+                                        accept_text_loss=args.accept_text_loss, archive_text=args.archive_text,
                                         idempotency_key=args.idempotency_key)
         if command == 'move':
             return service.move_pages(args.sources, args.to_project, apply=args.apply,
@@ -2711,6 +2744,8 @@ def dispatch(root, args, read_source, client=None):
         if command == 'queue' and args.action == 'retry':
             # The repair a failed operation names: the server requeues it for this client's origin only.
             return service.retry(args.operation_id)
+        if command == 'queue' and args.action == 'cancel':
+            return service.cancel_notes(args.operation_ids, reason=args.reason)
         if command == 'compat':
             raw = sys.stdin.read(8 * 1048576 + 1)
             if len(raw.encode()) > 8 * 1048576:

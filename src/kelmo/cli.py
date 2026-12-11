@@ -228,14 +228,16 @@ def through_daemon(args, argv, launcher):
                                            and bool(getattr(args, 'idempotency_key', None)))
     return daemon_client.call(root, op, body, path=path, resend=resend,
                               seconds=WAIT_CALL_SECONDS if getattr(args, 'wait', False) or (
-                                  args.command == 'mark' and args.apply) else 60.0)
+                                  args.command in PAGE_COMMANDS and args.apply) else 60.0)
 
 
 # Commands whose `state.cli` handler hands `--idempotency-key` to the service, which settles the key once: sent
 # again after a cut, they answer what the first send did. `register` takes the option for shared clients only.
 KEY_SETTLED_COMMANDS = frozenset({'create', 'add', 'promote'})
 
-# A `--wait` call follows the operation through its model calls.
+# A `--wait` call follows the operation through its model calls; a page command publishes before it answers, and the
+# edge core waits for that up to `client.PUBLICATION_SECONDS`, so this stays the longer of the two.
+PAGE_COMMANDS = frozenset({'remove', 'move', 'merge', 'mark'})
 WAIT_CALL_SECONDS = 900.0
 
 
@@ -291,16 +293,18 @@ def _dispatch_borrowed(service, args, commands, sources, stdin):
         _BORROWED_SERVICE.reset(token)
 
 
-def borrowed_read_only(argv):
-    """True for `status` and `client status`: they read the outbox and ask the server, and change neither, so the
-    edge core runs them without holding the outbox; the reads take it only where they touch it."""
+def leaves_outbox_free(argv):
+    """True for a command the edge core runs without holding the outbox throughout; each step takes it only where it
+    touches it. `status` and `client status` read the outbox and ask the server. A page command and `queue cancel`
+    send one write that never enters the outbox, and a hook must not wait for the publication behind it."""
     parser, _commands = build_parser(__version__)
     try:
         with _SILENCED, redirect_stdout(io.StringIO()):
             args = parser.parse_args(argv)
     except (SystemExit, UsageError):  # the borrowed run refuses it with its own error
         return False
-    return args.command == 'status' or (args.command == 'client' and getattr(args, 'action', None) == 'status')
+    return (args.command == 'status' or args.command in PAGE_COMMANDS
+            or (args.command, getattr(args, 'action', None)) in (('client', 'status'), ('queue', 'cancel')))
 
 
 def run_borrowed_client(client, argv, sources=None, stdin=None, *, root=None):
@@ -341,6 +345,7 @@ def dispatch(args, commands):
             return {'kelmo': identity()}
         # The worker sends a job's conversation beside its payload; it is never model input.
         conversation = payload.pop('conversation', None) if isinstance(payload, dict) else None
+        deadline = payload.pop('deadline_seconds', None) if isinstance(payload, dict) else None
         if args.provider_home is not None:
             if args.provider not in ('claude', 'codex'):
                 raise KelmoError('E_CONFIG', 'Provider home applies to claude and codex.')
@@ -351,7 +356,8 @@ def dispatch(args, commands):
             return resolve(args.provider, args.model, payload,
                            executable=str(args.provider_executable) if args.provider_executable else None,
                            command=json.loads(args.command_json) if args.command_json else None,
-                           effort=args.effort, timeout=args.timeout, conversation=conversation)
+                           effort=args.effort, timeout=args.timeout, conversation=conversation,
+                           deadline=deadline)
         except QuotaWait as wait:
             answer = {'outcome': 'quota_wait', 'reset_at': wait.reset_at}
             if wait.reason is not None:
@@ -660,20 +666,21 @@ def dispatch(args, commands):
             return service.reconcile(args.text, args.target)
         if args.command == 'register':
             return service.register(args.targets, kind=args.kind, summary=args.summary, apply=args.apply)
-        if args.command == 'remove':
-            return service.remove_pages(args.targets, apply=args.apply, plan_sha256=args.plan_sha256,
-                                        accept_dangling_links=args.accept_dangling_links,
-                                        accept_text_loss=args.accept_text_loss)
-        if args.command == 'move':
-            return service.move_pages(args.sources, args.to_project, apply=args.apply,
-                                      plan_sha256=args.plan_sha256)
         if getattr(args, 'as_client', None):
             raise KelmoError('E_INPUT', '--as-client applies only on a server host, through its running daemon.')
-        if (args.command in ('merge', 'mark') and args.apply and getattr(service, 'origin', True) is None
-                and (args.command == 'mark' or args.file)):
+        captures = (args.command == 'mark' or (args.command == 'merge' and args.file)
+                    or (args.command == 'remove' and args.archive_text))
+        if captures and args.apply and getattr(service, 'origin', True) is None:
             raise KelmoError('E_ORIGIN', f'On the server host `kelmo {args.command} --apply` archives an evidence '
                                          'note, which needs an origin: add --as-client CLIENT, an enrolled '
                                          'requester client of the server profile.')
+        if args.command == 'remove':
+            return service.remove_pages(args.targets, apply=args.apply, plan_sha256=args.plan_sha256,
+                                        accept_dangling_links=args.accept_dangling_links,
+                                        accept_text_loss=args.accept_text_loss, archive_text=args.archive_text)
+        if args.command == 'move':
+            return service.move_pages(args.sources, args.to_project, apply=args.apply,
+                                      plan_sha256=args.plan_sha256)
         if args.command == 'merge':
             from .creation import merge_file
             return service.merge_pages(args.sources, args.into, merge_file=merge_file(args, read_source),
@@ -681,7 +688,8 @@ def dispatch(args, commands):
                                        accept_text_loss=args.accept_text_loss,
                                        accept_dangling_links=args.accept_dangling_links)
         if args.command == 'mark':
-            return service.mark_pages(args.targets, facts=args.facts, status=args.status, priority=args.priority,
+            return service.mark_pages(args.targets, facts=args.facts, status=args.status, to=args.to,
+                                      priority=args.priority,
                                       unlink=args.unlink, reason=args.reason, apply=args.apply,
                                       plan_sha256=args.plan_sha256)
         if args.command == 'tool':
@@ -766,6 +774,8 @@ def dispatch(args, commands):
         if args.command == 'queue':
             if args.action == 'retry':
                 return {'operation': service.retry(args.operation_id)}
+            if args.action == 'cancel':
+                return service.cancel_notes(args.operation_ids, reason=args.reason)
             return {'operations': service.queue()}
     raise KelmoError('E_USAGE', 'Unknown command.', 2)
 

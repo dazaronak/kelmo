@@ -1515,9 +1515,10 @@ OPERATIONS = {
     # `kelmo remove`: the plan is previewed by a read and published by a write that repeats its hash. Both
     # need a requester-enrolled client: the verb removes pages of any project.
     'remove_preview': (False, {'targets': ((list,), True), 'accept_dangling_links': ((bool,), False),
-                               'accept_text_loss': ((bool,), False)}),
+                               'accept_text_loss': ((bool,), False), 'archive_text': ((bool,), False)}),
     'remove': (True, {'targets': ((list,), True), 'plan_sha256': ((str,), True),
-                      'accept_dangling_links': ((bool,), False), 'accept_text_loss': ((bool,), False)}),
+                      'accept_dangling_links': ((bool,), False), 'accept_text_loss': ((bool,), False),
+                      'archive_text': ((bool,), False)}),
     # `kelmo move`: any enrolled client reads the plan; a requester-enrolled client applies it.
     'move_preview': (False, {'sources': ((list,), True), 'project': ((str,), True)}),
     'move': (True, {'sources': ((list,), True), 'project': ((str,), True), 'plan_sha256': ((str,), True)}),
@@ -1530,6 +1531,8 @@ OPERATIONS = {
                      'accept_dangling_links': ((bool,), False)}),
     # `queue retry`: requeue a failed operation this client captured, as the local repair does.
     'retry': (True, {'operation_id': ((str,), True)}),
+    # `queue cancel`: withdraw notes this client captured that still wait for the wiki editor.
+    'cancel': (True, {'operation_ids': ((list,), True), 'reason': ((str,), True)}),
 }
 
 
@@ -1952,11 +1955,11 @@ class ClientSession:
     def read_register_preview(self, targets, kind='topic', summary=''):
         return self.service.register(targets, kind=kind, summary=summary)
 
-    def read_remove_preview(self, targets, accept_dangling_links=False, accept_text_loss=False):
+    def read_remove_preview(self, targets, accept_dangling_links=False, accept_text_loss=False, archive_text=False):
         # Any enrolled client may read the plan: it shows what the client can already read page by page.
         self.profile.contexts.require_origin(self.origin)
         return self.service.remove_pages(targets, accept_dangling_links=accept_dangling_links,
-                                         accept_text_loss=accept_text_loss)
+                                         accept_text_loss=accept_text_loss, archive_text=archive_text)
 
     def read_move_preview(self, sources, project):
         self.profile.contexts.require_origin(self.origin)
@@ -2024,9 +2027,18 @@ class ClientSession:
     def write_retry(self, key, operation_id):
         """The repair a failed operation's envelope names, for an operation this client's origin captured.
         Another origin's operation is not found, exactly as trace answers it."""
+        self._require_own(operation_id)
+        return self._operation_result({'operation': self.service.retry(operation_id)})
+
+    def write_cancel(self, key, operation_ids, reason):
+        # A note already withdrawn answers as such, so a resend under any key is safe.
+        for operation_id in operation_ids:
+            self._require_own(operation_id)
+        return self.service.cancel_notes(operation_ids, reason=reason, by=self.origin.client_id)
+
+    def _require_own(self, operation_id):
         if self.service.journal.origin_record(operation_id) != self.origin.to_dict():
             raise KelmoError('E_NOT_FOUND', 'Operation not found.')
-        return self._operation_result({'operation': self.service.retry(operation_id)})
 
     def _operation_result(self, result):
         # The exact archive receipt, when the operation already has one.
@@ -2039,12 +2051,13 @@ class ClientSession:
         # Registration is idempotent by itself: a registered target is reported, never registered twice.
         return self.service.register(targets, kind=kind, summary=summary, apply=True)
 
-    def write_remove(self, key, targets, plan_sha256, accept_dangling_links=False, accept_text_loss=False):
+    def write_remove(self, key, targets, plan_sha256, accept_dangling_links=False, accept_text_loss=False,
+                     archive_text=False):
         # A plan this vault already published answers as applied, so a resend under any key is safe.
         self.profile.contexts.require_origin(self.origin, requester=True)
         return self.service.remove_pages(targets, apply=True, plan_sha256=plan_sha256, remote=True,
                                          accept_dangling_links=accept_dangling_links,
-                                         accept_text_loss=accept_text_loss)
+                                         accept_text_loss=accept_text_loss, archive_text=archive_text)
 
     def write_move(self, key, sources, project, plan_sha256):
         # A plan this vault already published answers as applied, so a resend under any key is safe.
@@ -2160,6 +2173,20 @@ def _extend_spool(descriptor, offset, base_sha256, piece, sha256):
         raise KelmoError('E_CAPTURE_RETRY', 'The server spool differs from the received transcript; retry.')
 
 
+def _restore_spool(config, spool, provider, native_id, held):
+    """Write a spool the daily pass removed (session_storage) again, from its session's last snapshot: a client
+    that was away sends the piece after the bytes it knows the server has, and may never send another."""
+    from .sessions import Sessions, staged
+    sessions = Sessions(config)
+    try:
+        kept = sessions.latest(provider, native_id, held)
+    finally:
+        sessions.close()
+    if kept is not None:
+        with staged(spool) as stream:
+            stream.write(kept)
+
+
 @contextmanager
 def _spool_lock(config, directory, name, single_writer):
     if single_writer:
@@ -2215,7 +2242,10 @@ def session_capture(service, client_id, *, provider, native_id, event, content, 
     # offset 0 continues its session when its content does. The lock keeps any reader off a partial
     # file, and each written piece is read back from disk before the intake reads the spool.
     # In the state core every write runs on its one writer thread, which already gives that exclusion.
+    session = client_id + ':' + native_id
     with _spool_lock(config, directory, name, single_writer):
+        if offset and not (spool.exists() and spool.stat().st_size):
+            _restore_spool(config, spool, provider, session, (base_sha256, sha256))
         descriptor = os.open(spool, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             _extend_spool(descriptor, offset, base_sha256, piece, sha256)
@@ -2227,7 +2257,7 @@ def session_capture(service, client_id, *, provider, native_id, event, content, 
                     'range': [0, offset + size], 'sha256': sha256}
         sessions = Sessions(config)
         try:
-            result = sessions.capture(provider, client_id + ':' + native_id, spool, directory, event,
+            result = sessions.capture(provider, session, spool, directory, event,
                                       checkpoint_turns=settings['checkpoint_turns'], time_budget=None,
                                       capture_client_id=client_id, spool=True)
             with sessions.journal.conn as db:

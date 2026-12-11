@@ -145,6 +145,16 @@ Select the adapter in the existing executor JSON configuration:
 }
 ```
 
+`timeout_seconds` (at most 600) is the time one call gets. A batch of notes takes
+the model longer than one note, so `batch_note_seconds` (0 to 120, default 0)
+adds that many seconds for every note after the first, up to 840 seconds in
+all. With `timeout_seconds` 600 and `batch_note_seconds` 30, a batch of 8 gets
+810 seconds. The call then carries `deadline_seconds`. `kelmo executor` stops its
+provider 20 seconds before that time, and a custom program receives the shorter
+value as `deadline_seconds` in its request, so a limit of its own can follow it.
+Set the key only when the command's Kelmo is 0.3.6 or newer: an older one hands
+the field to the model. Kelmo before 0.3.6 refuses a configuration with this key.
+
 A local `kelmod` daemon runs its queue pass with the executor configuration setup
 recorded for it. On a server, or to run the pass in the foreground, run
 `kelmo worker daemon --vault /path/to/vault --executor-config /path/to/executor.json`.

@@ -2,7 +2,9 @@
 """Validate wiki links and derive backlinks without rewriting the wiki."""
 import argparse
 import json
+import os
 import posixpath
+import stat
 from pathlib import Path, PurePosixPath
 import re
 
@@ -57,6 +59,12 @@ class LinkIndex:
         return tuple(sorted(self.candidates.get(slugify(name), ())))
 
 
+def _markdown_files(root):
+    """Every Markdown file below `root` that is reached through no symbolic link, the file itself included."""
+    return [Path(directory, name) for directory, _folders, names in os.walk(root) for name in names
+            if name.endswith('.md') and stat.S_ISREG(os.lstat(os.path.join(directory, name)).st_mode)]
+
+
 def _within_root(path, root):
     return path.is_relative_to(root) and not any(
         part.is_symlink() for part in (path, *path.parents) if part.is_relative_to(root)
@@ -68,9 +76,9 @@ def audit(vault, overlays=None, wiki_root=None, source_paths=None, *, source_tex
     root = Path(wiki_root).resolve() if wiki_root is not None else vault / 'knowledge/wiki'
     # An overlay of None is a page this publication removes: it is absent, not a page with bad metadata.
     removed = {p for p, text in overlays.items() if text is None}
-    files = ({p for p in root.glob('**/*.md') if p.is_file() and _within_root(p, root)} | {
-        p for p in overlays if _within_root(p, root)
-    }) - removed
+    files = set(_markdown_files(root))
+    # A file found above needs no second look at its path; a publication overlays every page.
+    files = (files | {p for p in overlays if p not in files and _within_root(p, root)}) - removed
     relative = {str(p.relative_to(root)): p for p in files}
     contents = {name: overlays[path] if path in overlays else path.read_bytes()
                 for name, path in relative.items()}
@@ -148,8 +156,15 @@ def spelled_links(text, targets, registry=None):
 def snapshot(wiki_root):
     """Every Markdown file of the wiki as bytes, by wiki-relative path, as the link checks read them."""
     root = Path(wiki_root).resolve()
-    files = sorted(p for p in root.glob('**/*.md') if p.is_file() and _within_root(p, root))
+    files = sorted(_markdown_files(root))
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in files}
+
+
+def links_not_kept(index, text, source, target):
+    """The wikilinks of `text` that do not reach one page from `target`, the same one as from `source`."""
+    names = dict.fromkeys(match.group(1).strip() for match in WIKILINK.finditer(text))
+    return [name for name in names
+            if len(index.resolve(name, target)) != 1 or index.resolve(name, source) != index.resolve(name, target)]
 
 
 def fact_links(wiki_root, targets, facts):

@@ -197,6 +197,17 @@ against the published items is the only check of the content itself.
 A note the model declines whole with `unresolved` ends `unresolved` with the
 model's reason, as before, and is recorded with every unit open.
 
+## Withdraw a waiting note
+
+`kelmo queue cancel OPERATION_ID... --reason TEXT` takes notes out of the queue
+before the editor reads them. It takes a note that waits or is parked, and one
+that failed in the editor. The text stays archived and searchable, the reason
+stays in `kelmo trace`, and the note can no longer be retried. All of the listed
+notes are cancelled or none: a note the editor holds, one whose publication is
+already decided and one that is not archived yet refuse the command. A shared
+client cancels only notes it captured itself. The same text sent again is
+refused with `E_STATE`; give it a new `--idempotency-key` to send it after all.
+
 ## Batched apply
 
 With `[editor] batch_apply = true`, the pass over waiting notes (`dream apply`,
@@ -260,6 +271,14 @@ the others out of its answer whole: thinning every note to fit loses what is
 dropped, and a note left out whole loses nothing. A note left out that way, and
 a note whose own page the budget leaves out, is not asked for again in that
 conversation and runs alone afterwards.
+
+When the executor gives no answer to a whole batch, most often because its time
+ran out, the pass asks again with the two newest notes left out: 8, 6, 4, 2,
+then one note at a time. The notes left out take their turn after the older ones
+in the same pass, an unanswered batch spends no attempt of its notes, and the
+size that worked stays for that project until the pass ends. The executor
+setting `batch_note_seconds` gives a larger batch more time in the first place
+(see [Executors](EXECUTORS.md#worker-configuration)).
 
 A note whose batch answered and did not settle it says why. `kelmo trace` shows
 an `editor_batch` event on it with the reason, and the first note of the batch

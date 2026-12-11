@@ -224,6 +224,8 @@ def test_audit_batch_of_five_overlapping_new_facts_all_completes(service, monkey
     {'timeout_seconds': float('nan')},
     {'timeout_seconds': float('inf')},
     {'timeout_seconds': 0},
+    {'batch_note_seconds': -1},
+    {'batch_note_seconds': True},
     {'max_attempts': 0},
     {'max_attempts': 1.5},
     {'unexpected': True},
@@ -815,3 +817,8 @@ def test_a_ref_name_conflict_stays_a_git_failure(tmp_path, monkeypatch):
     with pytest.raises(KelmoError) as failed:
         engine.git(tmp_path, 'update-ref', 'refs/heads/a/b', 'x')
     assert failed.value.code == 'E_GIT'
+
+
+def test_the_longest_executor_call_ends_before_the_consulting_lease():
+    from kelmo import daemon, editor
+    assert daemon.TIMEOUT_CEILING < daemon.BATCH_TIMEOUT_CEILING <= editor.LEASE_SECONDS - 60

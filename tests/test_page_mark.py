@@ -1,7 +1,7 @@
 """kelmo mark: page status, page priority and fact links changed by command, in reviewed chunks."""
 import pytest
 
-from test_editor_scoping import FEATURE, NOTES, build_world
+from test_editor_scoping import FEATURE, NOTES, OPS, OTHER, build_world
 
 
 @pytest.fixture
@@ -50,6 +50,65 @@ def test_an_open_status_on_a_topic_page_and_a_topic_page_close_are_refused(world
 def test_a_protected_fact_is_skipped_and_listed(world):
     plan = world.service.mark_pages(facts=['rule.release-review'], status='retired', reason='t')
     assert plan['skipped'] and plan['refused']  # skipped, and nothing else is left to change
+
+
+def test_a_fact_moves_to_another_page_with_its_text_and_status(world):
+    before = world.fact('app.archive')
+    plan, done = apply(world, facts=['app.archive'], to=NOTES.removesuffix('.md'))
+    [item] = plan['facts']
+    assert (item['previous_target'], item['target'], item['status']) == (OTHER, NOTES, before['status'])
+    assert item['previous_archive_id'] == before['ark_id']
+    after = world.fact('app.archive')
+    assert done['applied'] and (after['target'], after['text'], after['status']) == (
+        NOTES, before['text'], before['status'])
+    wiki = world.service.config.wiki
+    assert before['text'] in (wiki / NOTES).read_text() and before['text'] not in (wiki / OTHER).read_text()
+    plan, _ = apply(world, facts=['app.archive'], to=FEATURE, status='backlog')
+    assert (world.fact('app.archive')['target'], world.fact('app.archive')['status']) == (FEATURE, 'backlog')
+
+
+def test_a_fact_moves_into_another_project(tmp_path, monkeypatch):
+    for world in build_world(tmp_path, monkeypatch, other_project=True):
+        apply(world, facts=['app.archive'], to=OPS)
+        assert world.fact('app.archive')['target'] == OPS
+
+
+def test_a_fact_move_names_what_stops_it(world):
+    from kelmo.errors import KelmoError
+    apply(world, facts=['app.export'], status='backlog')
+
+    def refused(**kwargs):
+        return ' '.join(world.service.mark_pages(reason='t', **kwargs)['refused'])
+    assert 'not a work page' in refused(facts=['app.export'], to=NOTES)
+    assert 'is not registered' in refused(facts=['app.export'], to='projects/app/absent.md')
+    assert 'Nothing to change' in refused(facts=['app.export'], to=FEATURE)
+    for wrong in (dict(targets=[FEATURE], to=NOTES), dict(facts=['app.export'], to=' ')):
+        with pytest.raises(KelmoError) as error:
+            world.service.mark_pages(reason='t', **wrong)
+        assert error.value.code == 'E_INPUT'
+    world.service.create('The notes cover imports.', project='app', selected=[NOTES])
+    assert 'waits for the editor' in refused(facts=['app.archive'], to=NOTES)
+
+
+def test_a_fact_whose_link_would_reach_another_page_does_not_move():
+    from kelmo.wiki import links
+    index = links.LinkIndex({'projects/a/notes.md': b'# A\n', 'projects/b/notes.md': b'# B\n',
+                             'projects/a/plan.md': b'# Plan\n'})
+    text = 'See [[notes]], [[plan]], [[projects/a/notes]] and [[notes|again]].'
+    assert links.links_not_kept(index, text, 'projects/a/work.md', 'projects/b/work.md') == ['notes']
+    assert links.links_not_kept(index, text, 'projects/a/work.md', 'projects/a/other.md') == []
+    assert links.links_not_kept(index, 'See [[gone]].', 'projects/a/work.md', 'projects/b/work.md') == ['gone'], (
+        'the publication counts a broken link on its new page as a new one')
+
+
+def test_the_preview_of_a_move_refuses_such_a_link(world, monkeypatch):
+    from kelmo.wiki import engine
+    registry = world.registry()
+    registry['facts']['app.archive']['text'] = 'See [[notes]].'
+    monkeypatch.setattr(engine, 'load_registry', lambda _vault: registry)
+    monkeypatch.setattr('kelmo.wiki.links.links_not_kept', lambda *_args: ['notes'])
+    plan = world.service.mark_pages(facts=['app.archive'], to=NOTES, reason='t')
+    assert ['[[notes]] would not reach its page' in text for text in plan['refused']] == [True]
 
 
 def test_the_reviewed_plan_is_the_applied_one(world):

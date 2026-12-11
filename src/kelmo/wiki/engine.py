@@ -249,7 +249,7 @@ def registry_view(raw):
 
     Read-only callers (a comparison, a lookup, the baseline of a transform that copies first, as every
     `apply_*` does) use it instead of a private parse: one parse of a large registry costs hundreds of MiB.
-    A caller that changes a registry starts from `load_registry` or `copy.deepcopy`. The committed generation
+    A caller that changes a registry starts from `load_registry` or `pages.registry_copy`. The committed generation
     and the working file carry the same bytes after a publication, so both resolve to the same object."""
     key = hashlib.sha256(raw).digest()
     with _VIEWS_LOCK:
@@ -617,13 +617,13 @@ def _validate_v3(registry):
 def render_v3(vault, registry, wiki_root):
     """Every registered page for one publication; unmanaged bytes come from the current file."""
     wiki = Path(wiki_root).resolve()
-    result = {}
+    result, index = {}, pages.RenderIndex(registry)
     for target in sorted(registry['pages']):
         path = wiki / target
         if any(item.is_symlink() for item in (path, *path.parents)) or not path.resolve().is_relative_to(wiki):
             raise ValueError('wiki target traverses symlink')
         existing = path.read_bytes().decode('utf-8') if path.exists() else None
-        result[path] = pages.render_v3_page(target, existing, registry)
+        result[path] = pages.render_v3_page(target, existing, registry, index)
     return result
 
 
@@ -1484,7 +1484,7 @@ def apply_semantic_intent(registry, intent):
     """
     order, cited = _intent_sources(intent)
     delta = intent['delta']
-    result = copy.deepcopy(registry)
+    result = pages.registry_copy(registry)
     person = person_targets(result)
     for operation_id in order:
         entry = cited[operation_id]
@@ -1721,7 +1721,7 @@ def registration_entry(wiki, registry, target, *, kind='topic', summary=''):
 
 def apply_registration(registry, entries):
     """The only registry transform explicit registration makes: new legacy page entries, nothing else."""
-    result = copy.deepcopy(registry)
+    result = pages.registry_copy(registry)
     for target, entry in sorted(entries.items()):
         if (target in result['pages'] or target in result['redirects'] or target in removed_paths(result)
                 or entry['page_id'] in identity_namespace(result)):
@@ -1751,17 +1751,17 @@ def apply_project_map(registry, project, *, target=None):
     maps = [path for path, entry in registry['pages'].items()
             if pages.project_of(path) == project and entry.get('layout') == 'project-map']
     if len(maps) == 1:
-        return copy.deepcopy(registry)
+        return pages.registry_copy(registry)
     if len(maps) > 1:
         raise Conflict('Project has multiple maps')
     existing = registry['pages'].get(target)
     if existing and existing['layout'] == 'project-map' and existing['page_id'] == project:
-        return copy.deepcopy(registry)
+        return pages.registry_copy(registry)
     if target in registry['pages'] or target in registry['redirects'] or target in removed_paths(registry):
         raise Conflict('Project map target is already registered or redirected')
     if project in identity_namespace(registry):
         raise Conflict('Project identity is already in use')
-    result = copy.deepcopy(registry)
+    result = pages.registry_copy(registry)
     result['pages'][target] = initial_registry(registry['authority_id'], project)['pages'][target]
     return result
 
@@ -1794,7 +1794,7 @@ def apply_project_rename(registry, old, new):
                 or dest in moves.values()):
             raise Conflict('Destination project path is already registered or redirected')
         moves[target] = dest
-    result = copy.deepcopy(registry)
+    result = pages.registry_copy(registry)
     result['pages'] = {}
     for target, entry in registry['pages'].items():
         entry = copy.deepcopy(entry)
@@ -1911,7 +1911,7 @@ def apply_action_intent(registry, intent):
         raise OwnershipConflict('Prepared action intent names a different action')
     if registry['actions'].get(action_id, {}).get('revision') != intent['expected_revision']:
         raise OwnershipConflict('Prepared action intent no longer matches the accepted revision')
-    result = copy.deepcopy(registry)
+    result = pages.registry_copy(registry)
     result['actions'][action_id] = copy.deepcopy(record)
     return _stale_narratives(result)
 
@@ -2230,12 +2230,13 @@ def _commit_registry(vault, registry, title, wiki_root=None, *, _wiki_locked=Fal
     page_ops = _page_ops or {}
     moves = (apply_project_rename(previous, *_project_map)[1] if isinstance(_project_map, tuple)
              else apply_page_moves(previous, **page_ops['move'])[1] if 'move' in page_ops else {})
+    index = pages.RenderIndex(registry) if moves else None
     for source, destination in moves.items():
         source_path, destination_path = wiki_root / source, wiki_root / destination
         if any(part.is_symlink() for part in (source_path, *source_path.parents)) or not source_path.is_file():
             raise OwnershipConflict('Original page is missing or unsafe: ' + source)
         rendered[destination_path] = pages.render_v3_page(
-            destination, source_path.read_bytes().decode('utf-8'), registry)
+            destination, source_path.read_bytes().decode('utf-8'), registry, index)
         rendered[source_path] = None
     for target in (*page_ops.get('files', ()), *page_ops.get('pages', ()),
                    *page_ops.get('merge', {}).get('sources', ())):
@@ -2568,11 +2569,13 @@ def removable_file(vault, registry, target, *, accept_text_loss=False):
                                    'delete it by hand, readers do not see it.') from error
     if not accept_text_loss:
         raise KelmoError('E_INPUT', 'File ' + target + ' is ' + str(path.stat().st_size) + ' bytes of '
-                                   'hand-written text; pass --accept-text-loss to remove it.')
+                                   'hand-written text; pass --archive-text to keep it in the archive, or '
+                                   '--accept-text-loss to lose it.')
 
 
-def _removal_refusal(registry, target, batch):
-    """Why a registered page cannot leave, or None. A page leaves only when nothing lives on it."""
+def _removal_refusal(registry, target, batch, *, merging=False):
+    """Why a registered page cannot leave, or None. A page leaves only when nothing lives on it; a page that is
+    `merging` takes its narratives along."""
     entries = registry['pages']
     entry = entries.get(target)
     if entry is None:
@@ -2585,15 +2588,22 @@ def _removal_refusal(registry, target, batch):
         return ('Page ' + target + ' holds ' + str(len(held)) + ' facts ('
                 + ', '.join(key + ' ' + status for key, status in held[:5]) + ('; ...' if len(held) > 5 else '')
                 + '); a removal never drops a fact, so the page stays while a fact lives on it.')
+    if not merging and page_narratives(registry, [target]):
+        return 'Page ' + target + ' holds a narrative and stays.'
     return next(_page_ties(registry, target, batch), None)
 
 
+def page_narratives(registry, targets):
+    """The narratives written on these pages, by id."""
+    identities = {registry['pages'][target]['page_id'] for target in targets}
+    return {key: narrative for key, narrative in sorted(registry['narratives'].items())
+            if narrative['page_id'] in identities}
+
+
 def _page_ties(registry, target, batch):
-    """What besides facts keeps a registered page where it is, one sentence each."""
+    """What besides its own text keeps a registered page where it is, one sentence each."""
     entries = registry['pages']
     identity = entries[target]['page_id']
-    if any(narrative['page_id'] == identity for narrative in registry['narratives'].values()):
-        yield 'Page ' + target + ' holds a narrative and stays.'
     if any(other['parent'] == target for name, other in entries.items() if name not in batch):
         yield 'Page ' + target + ' has child pages; remove or re-home them first.'
     if any(action['subject_id'] == identity for action in registry['actions'].values()):
@@ -2613,14 +2623,14 @@ def apply_page_removals(registry, targets, stamp=None):
     """
     targets = list(dict.fromkeys(targets))
     if not targets:
-        return copy.deepcopy(registry)
+        return pages.registry_copy(registry)
     entries = registry['pages']
     for target in targets:
         refusal = _removal_refusal(registry, target, targets)
         if refusal:
             raise KelmoError('E_INPUT', refusal)
     stamp = stamp or {}
-    result = copy.deepcopy(registry)
+    result = pages.registry_copy(registry)
     removed = {entries[target]['page_id'] for target in targets}
     heirs = {}
     stones = dict(removed_paths(result))
@@ -2664,7 +2674,8 @@ def removable_page(vault, registry, target, *, accept_text_loss=False):
     text = pages.unmanaged_text(path.read_bytes().decode('utf-8'))
     if text and not accept_text_loss:
         raise KelmoError('E_INPUT', 'Page ' + target + ' holds ' + str(len(text.encode('utf-8')))
-                         + ' bytes of hand-written text; pass --accept-text-loss to remove it with the page.')
+                         + ' bytes of hand-written text; pass --archive-text (remove) to keep it in the '
+                         'archive, or --accept-text-loss to lose it with the page.')
 
 
 TEXT_PREVIEW = 2000
@@ -2677,7 +2688,8 @@ def _removal_title(plan, plan_sha256):
              else f'chore(knowledge): Remove {len(names)} pages', '']
     for target in names:
         item = plan['items'][target]
-        lines.append(f"Removed {item['kind']} {target} ({item['text_bytes']} bytes of hand-written text)")
+        lines.append(f"Removed {item['kind']} {target} ({item['text_bytes']} bytes of hand-written text"
+                     + (', archived)' if plan['archive_text'] and item['text_bytes'] else ')'))
     lines.extend(f'Left dangling: {source}:{line} -> {link}' for source, line, link in plan['dangling_links'])
     lines.extend(['', REMOVAL_TRAILER + plan_sha256])
     return '\n'.join(lines)
@@ -2698,7 +2710,8 @@ def applied_plan(vault, trailer, plan_sha256):
     return None
 
 
-def removal_plan(vault, targets, *, waiting=(), accept_dangling_links=False, accept_text_loss=False):
+def removal_plan(vault, targets, *, waiting=(), accept_dangling_links=False, accept_text_loss=False,
+                 archive_text=False, enrolled=()):
     """What one removal would publish, with every refusal that stops it; nothing is written.
 
     `plan_sha256` is the review identity an apply must repeat. It covers every named file's bytes,
@@ -2706,11 +2719,14 @@ def removal_plan(vault, targets, *, waiting=(), accept_dangling_links=False, acc
     dangling, the pages that lose a link, and both accepted losses, so what is applied is what was
     read. A plan with a refusal carries `refused` and no hash. The checks are the ones the
     publication runs, up to the write: a plan with a hash is one the apply publishes unless the
-    store changes first. `waiting` names, per waiting note, the pages it selected.
+    store changes first. `waiting` names, per waiting note, the pages it selected. With `archive_text` the
+    caller archives the hand-written text before the removal (`removal_notes`), so none of it is a loss.
+    `enrolled` is the controller enrollment: a page that shows one of its subjects stays, as for a move or merge.
     """
     vault = Path(vault).resolve()
     config = Config.load(vault)
     wiki = config.wiki
+    text_kept = accept_text_loss or archive_text
     registry = load_registry(vault)
     stones = removed_paths(registry)
     files, registered, gone, refused = [], [], [], []
@@ -2722,10 +2738,12 @@ def removal_plan(vault, targets, *, waiting=(), accept_dangling_links=False, acc
     for target in dict.fromkeys(targets):
         if target in batch:
             refusal = _removal_refusal(registry, target, batch)
+            if not refusal and _held_by_enrollment(registry, registry['pages'][target], enrolled):
+                refusal = 'Page ' + target + ' ' + ENROLLED + '.'
             try:
                 if refusal:
                     raise KelmoError('E_INPUT', refusal)
-                removable_page(vault, registry, target, accept_text_loss=accept_text_loss)
+                removable_page(vault, registry, target, accept_text_loss=text_kept)
                 registered.append(target)
             except KelmoError as error:
                 refuse(target, error)
@@ -2733,7 +2751,9 @@ def removal_plan(vault, targets, *, waiting=(), accept_dangling_links=False, acc
             gone.append(target)
         else:
             try:
-                removable_file(vault, registry, target, accept_text_loss=accept_text_loss)
+                removable_file(vault, registry, target, accept_text_loss=text_kept)
+                if archive_text:
+                    _utf8_text(wiki / target, target)
                 files.append(target)
             except KelmoError as error:
                 refuse(target, error)
@@ -2772,9 +2792,9 @@ def removal_plan(vault, targets, *, waiting=(), accept_dangling_links=False, acc
                             redirect=result['redirects'].get(target))
             items[target] = item
     review = digest(encoded({'items': items, 'accept_dangling_links': bool(accept_dangling_links),
-                             'accept_text_loss': bool(accept_text_loss), 'dangling_links': dangling,
-                             'already_removed': sorted(gone), 'loses_link': loses_link}))
-    plan = dict(base, items=items, loses_link=loses_link, plan_sha256=review)
+                             'accept_text_loss': bool(accept_text_loss), 'archive_text': bool(archive_text),
+                             'dangling_links': dangling, 'already_removed': sorted(gone), 'loses_link': loses_link}))
+    plan = dict(base, items=items, loses_link=loses_link, plan_sha256=review, archive_text=bool(archive_text))
     if names:
         # The publication's own checks, up to the write: page budgets, links, uncommitted knowledge.
         try:
@@ -2794,8 +2814,8 @@ def removal_plan(vault, targets, *, waiting=(), accept_dangling_links=False, acc
         except (KelmoError, ValueError, WikiProblem) as error:
             return dict(base, refused=[{'target': None, 'code': getattr(error, 'code', 'E_CONFLICT'),
                                         'message': str(error)}])
-    accepted = ([f'{len(files)} unregistered files'] if files else [])
-    text_lost = sum(items[target]['text_bytes'] for target in registered)
+    accepted = [f'{len(files)} unregistered files'] if files and not archive_text else []
+    text_lost = 0 if archive_text else sum(items[target]['text_bytes'] for target in registered)
     if text_lost:
         accepted.append(f'{text_lost} bytes of hand-written text on registered pages')
     if dangling:
@@ -2806,6 +2826,32 @@ def removal_plan(vault, targets, *, waiting=(), accept_dangling_links=False, acc
                                  else pages.unmanaged_text((wiki / target).read_bytes().decode('utf-8', 'replace'))
                                  )[:TEXT_PREVIEW] for target in names if items[target]['text_bytes']}
     return plan
+
+
+def _utf8_text(path, target):
+    try:
+        return path.read_bytes().decode('utf-8')
+    except UnicodeDecodeError as error:
+        raise KelmoError('E_INPUT', 'File ' + target + ' is not UTF-8 text, so the archive cannot keep it; copy it '
+                                   'elsewhere and pass --accept-text-loss.') from error
+
+
+def removal_notes(vault, plan):
+    """{path: note}: the hand-written text a reviewed removal takes out of the wiki, one archive note per page
+    that has any. The text follows the heading unchanged, after the YAML header the page came with."""
+    wiki, notes = Config.load(vault).wiki, {}
+    for target, item in plan['items'].items():
+        text = _utf8_text(wiki / target, target)
+        if item['kind'] != 'file':
+            text = pages.carried_header(text) + pages.unmanaged_text(text)
+        if not text:
+            continue
+        project = pages.project_of(target)
+        notes[target] = '\n'.join(['---', *([f'project: {project}'] if project else []),
+                                   'domain: ' + ('life' if target.startswith('life/') else 'dev'),
+                                   'tags: [wiki-removed]', '---', '# Removed from the wiki: ' + target, '',
+                                   text])
+    return notes
 
 
 def remove_pages(vault, plan, *, removed_at):
@@ -2860,10 +2906,9 @@ def _merge_sources(registry, sources, into, enrolled=()):
                                     + into + ' first.'))
         elif entry['layout'] == 'project-map' or source in people:
             refused.append((source, 'Page ' + source + ' is a project map or a person page and stays.'))
-        elif entry['repositories'] or _shows_subject(registry, entry, enrolled):
+        elif _held_by_enrollment(registry, entry, enrolled):
             # Its links would pass to the kept page and change which pages show the subject.
-            refused.append((source, 'Page ' + source + ' shows an action, an enrolled feature or a repository '
-                                    'by enrollment; update that enrollment or drop the link first.'))
+            refused.append((source, 'Page ' + source + ' ' + ENROLLED + '.'))
     return refused
 
 
@@ -2941,8 +2986,9 @@ def merge_changes(registry, sources, into, merge_file):
     for change in changes:
         checks.append({'fact_key': change['fact_key'], 'verified_match': {
             'result': 'existing', 'fact_key': change['fact_key'], 'revision': change['expected_revision']}})
-    if not changes and not refused:
-        refused.append((None, 'The merged pages hold no facts; remove them with kelmo remove instead.'))
+    if not changes and not refused and not page_narratives(registry, sources):
+        refused.append((None, 'The merged pages hold no facts and no narrative; remove them with kelmo remove '
+                              'instead.'))
     return ({'changes': changes, 'checks': checks, 'attestation': attestation} if not refused else None), refused
 
 
@@ -2960,8 +3006,8 @@ def merge_note(sources, into, plan_sha256, merge_file, prepared):
 def apply_page_merges(registry, sources, into):
     """The page part of a merge, once the facts have moved: empty sources leave into the kept page.
 
-    Each source must hold no fact and no narrative any more. Its entry is dropped; its links join the
-    kept page's links; a link to it from another page now names the kept page; its aliases join the kept
+    Each source must hold no fact any more. Its narratives go to the kept page with their text, evidence
+    and state. Its entry is dropped; its links join the kept page's links; a link to it from another page now names the kept page; its aliases join the kept
     page's aliases; every redirect that named it and its own path now redirect to the kept page. No
     tombstone is written: the redirect reserves the path, and a note that still names the source lands on
     the kept page, where its facts now are.
@@ -2969,12 +3015,12 @@ def apply_page_merges(registry, sources, into):
     sources = list(dict.fromkeys(sources))
     entries = registry['pages']
     for source in sources:
-        refusal = _removal_refusal(registry, source, sources)
+        refusal = _removal_refusal(registry, source, sources, merging=True)
         if refusal:
             raise KelmoError('E_INPUT', refusal)
     if into not in entries or into in sources:
         raise KelmoError('E_INPUT', 'Page ' + str(into)[:120] + ' is not a registered page outside the merge.')
-    result = copy.deepcopy(registry)
+    result = pages.registry_copy(registry)
     heir = entries[into]['page_id']
     gone = {entries[source]['page_id'] for source in sources}
     home = result['pages'][into]
@@ -2992,6 +3038,11 @@ def apply_page_merges(registry, sources, into):
         if _content(entry) != _content(entries[target]):
             entry['previous_revision'] = entry['revision']
             entry['revision'] = entity_revision(entry)
+    for key in page_narratives(registry, sources):
+        narrative = result['narratives'][key]
+        narrative['page_id'] = heir
+        narrative['previous_revision'] = narrative['revision']
+        narrative['revision'] = entity_revision(narrative)
     for path, identity in list(result['redirects'].items()):
         if identity in gone:
             result['redirects'][path] = heir
@@ -3006,7 +3057,7 @@ def merge_plan(vault, sources, into, *, merge_file=None, waiting=(), accept_text
     """What one merge would publish, with every refusal that stops it; nothing is written.
 
     Without `merge_file` the plan lists every fact the merge must account for, so the session can
-    write the merged text; with it the plan also carries the declared changes. `plan_sha256` covers the
+    write the merged text, and the narratives that go to the kept page as they are; with it the plan also carries the declared changes. `plan_sha256` covers the
     pages, their facts and revisions, the accepted loss and the merge file, so what is applied is what
     the session read and wrote.
     """
@@ -3044,7 +3095,9 @@ def merge_plan(vault, sources, into, *, merge_file=None, waiting=(), accept_text
     for source in sources:
         path = config.wiki / source
         texts[source] = pages.unmanaged_text(path.read_bytes().decode('utf-8')) if path.is_file() else ''
-    plan = dict(base, facts=listed, into_facts=own,
+    narratives = {key: {'text': narrative['text'], 'state': narrative['state'], 'revision': narrative['revision']}
+                  for key, narrative in page_narratives(registry, sources).items()}
+    plan = dict(base, facts=listed, into_facts=own, narratives=narratives,
                 pages={target: {'page_id': entries[target]['page_id'], 'revision': entries[target]['revision']}
                        for target in [*sources, into]},
                 text={source: text for source, text in texts.items() if text})
@@ -3065,6 +3118,7 @@ def merge_plan(vault, sources, into, *, merge_file=None, waiting=(), accept_text
     if refused:
         return dict(plan, refused=refused)
     plan['plan_sha256'] = digest(encoded({'facts': listed, 'into_facts': own, 'pages': plan['pages'],
+                                          'narratives': narratives,
                                           'accept_text_loss': bool(accept_text_loss),
                                           'accept_dangling_links': bool(accept_dangling_links),
                                           'dangling_links': plan['dangling_links'], 'merge_file': merge_file}))
@@ -3115,11 +3169,15 @@ def _held_subjects(registry, enrolled=()):
     return {action['subject_id'] for action in registry['actions'].values()} | set(enrolled)
 
 
-def _shows_subject(registry, entry, enrolled=()):
-    """True when the page is a held subject or links to one. Any other feature page moves and merges
-    like any page."""
+ENROLLED = ('shows an action, an enrolled feature or a repository by enrollment; update that enrollment or drop the '
+            'link first')
+
+
+def _held_by_enrollment(registry, entry, enrolled=()):
+    """True when the page is a held subject, links to one or is enrolled with a repository: no page command
+    removes, moves or merges it. Any other feature page is handled like any page."""
     held = _held_subjects(registry, enrolled)
-    return entry['page_id'] in held or bool(held.intersection(entry['links']))
+    return bool(entry['repositories']) or entry['page_id'] in held or bool(held.intersection(entry['links']))
 
 
 def _feature_enrollment(previous, result, enrolled=()):
@@ -3164,9 +3222,8 @@ def page_moves(registry, sources, project, enrolled=()):
         elif (dest in entries or dest in stones or dest in moves.values()
               or registry['redirects'].get(dest, entry['page_id']) != entry['page_id']):
             problems.append('cannot move to ' + dest + ': that path is registered, removed or redirected')
-        if entry['repositories'] or _shows_subject(registry, entry, enrolled):
-            problems.append('shows an action, an enrolled feature or a repository by enrollment; update that '
-                            'enrollment or drop the link first')
+        if _held_by_enrollment(registry, entry, enrolled):
+            problems.append(ENROLLED)
         rules = sorted(key for key, fact in registry['facts'].items()
                        if fact['target'] == source and (fact['protected'] or fact['mandatory']))
         if rules:
@@ -3191,7 +3248,7 @@ def apply_page_moves(registry, sources, project):
     moves, refused = page_moves(registry, sources, project)
     if refused:
         raise KelmoError('E_INPUT', refused[0][1])
-    result = copy.deepcopy(registry)
+    result = pages.registry_copy(registry)
     home = pages.project_entry(registry, project)
     listed = result['pages'][home]['links']
     for source, dest in moves.items():

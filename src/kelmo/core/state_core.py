@@ -34,7 +34,7 @@ READS = frozenset({
     'archive_record', 'show', 'doctor', 'list', 'search', 'compat_metadata',
 })
 WRITES = frozenset({
-    'capture', 'create', 'register', 'remove_pages', 'merge_pages', 'move_pages', 'reconcile', 'capture_source', 'propose_archived_note', 'run', 'retry', 'forget',
+    'capture', 'create', 'register', 'remove_pages', 'merge_pages', 'move_pages', 'reconcile', 'capture_source', 'propose_archived_note', 'run', 'retry', 'cancel_notes', 'forget',
     'graph_rebuild', 'apply_action',
 })
 SHARED_ATTRIBUTES = frozenset({'root', 'config', 'bindings', 'context_bindings'})

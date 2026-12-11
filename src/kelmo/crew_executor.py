@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from .daemon import validate_argv, validate_timeout
+from .daemon import BATCH_TIMEOUT_CEILING, validate_argv, validate_timeout
 from .errors import KelmoError
 from .executor import termination_forwarding
 from .wiki.engine import atomic_write, durable_directory, sync_directory
@@ -87,6 +87,8 @@ def run(request, config):
     crew = config.get('crew_executable')
     validate_argv([crew], 'E_CONFIG')
     timeout = validate_timeout(config.get('timeout_seconds', 120), 'E_CONFIG')
+    if 'deadline_seconds' in request:
+        timeout = validate_timeout(request['deadline_seconds'], ceiling=BATCH_TIMEOUT_CEILING)
     directory = config.get('state_dir')
     if not isinstance(directory, str) or not Path(directory).is_absolute():
         raise KelmoError('E_CONFIG', 'state_dir must be an absolute private directory.')

@@ -8,6 +8,7 @@ identity. A transcript has no size ceiling.
 """
 from contextlib import contextmanager
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ import sqlite3
 import stat
 import time
 import uuid
+import zlib
 
 from .errors import KelmoError, retry_busy
 from .journal import Journal, now
@@ -48,16 +50,36 @@ def _digests(raw, boundaries):
     return digests
 
 
+@contextmanager
+def staged(path):
+    """A stream whose bytes become the file at `path` once the block ends: whole and durable, or not at all."""
+    temporary = path.with_name('.stage-' + uuid.uuid4().hex)
+    try:
+        with open(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        engine.sync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _snapshot_file(config, checksum):
+    """The bytes of one snapshot's own file: as captured, or compressed once it settled (session_storage)."""
     path = config.internal('.state/sessions/transcripts/' + checksum + '.jsonl')
     try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            descriptor, packed = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), False
+        except FileNotFoundError:
+            # The compressed file is in place before the original goes, so one of the two is always there.
+            descriptor, packed = os.open(f'{path}.gz', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), True
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             os.close(descriptor)
             raise KelmoError('E_STATE', 'Session snapshot must be a regular file.')
         with os.fdopen(descriptor, 'rb') as stream:
-            return stream.read()
-    except OSError as error:
+            return gzip.decompress(stream.read()) if packed else stream.read()
+    except (OSError, EOFError, zlib.error) as error:
         raise KelmoError('E_STATE', 'Session snapshot is missing or unreadable.') from error
 
 
@@ -139,6 +161,18 @@ class Sessions:
     def close(self):
         if self._owns_journal:
             self.journal.close()
+
+    def _key(self, provider, native_id):
+        return digest(json.dumps([self.config.vault_id, self.config.label, provider, native_id]).encode())
+
+    def latest(self, provider, native_id, hashes):
+        """The bytes of the last snapshot of a session when it is one of `hashes` and reads back, else None."""
+        row = self.journal.conn.execute('SELECT latest_hash FROM sessions WHERE session_key=?',
+                                        (self._key(provider, native_id),)).fetchone()
+        try:
+            return self.snapshot(row['latest_hash']) if row is not None and row['latest_hash'] in hashes else None
+        except KelmoError:
+            return None
 
     @contextmanager
     def _lock(self):
@@ -272,17 +306,8 @@ class Sessions:
         directory = self.config.internal('.state/sessions/transcripts')
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         path = self.config.internal('.state/sessions/transcripts/' + checksum + '.jsonl')
-        temporary = self.config.internal('.state/sessions/transcripts/.stage-' + uuid.uuid4().hex)
-        fd = os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        try:
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(memoryview(raw)[0 if base is None else base[1]:])
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, path)
-            engine.sync_directory(path.parent)
-        finally:
-            temporary.unlink(missing_ok=True)
+        with staged(path) as stream:
+            stream.write(memoryview(raw)[0 if base is None else base[1]:])
 
     def _extends(self, raw, previous, boundary, digests):
         """Whether raw starts with the first `boundary` bytes (the complete records) of snapshot `previous`."""
@@ -348,7 +373,7 @@ class Sessions:
                 raise KelmoError('E_INPUT', 'Transcript could not be opened for capture.') from error
             raw = b''.join(pieces)
             parsed = parse(provider, raw, deadline=deadline)
-            key = digest(json.dumps([self.config.vault_id, self.config.label, provider, native_id]).encode())
+            key = self._key(provider, native_id)
             identity = f'{info.st_dev}:{info.st_ino}'
             db = self.journal.conn
             previous = db.execute('SELECT * FROM sessions WHERE session_key=?', (key,)).fetchone()

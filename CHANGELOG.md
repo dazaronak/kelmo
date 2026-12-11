@@ -6,6 +6,47 @@ entry here.
 
 ## [Unreleased]
 
+### Added
+
+- The daemon tidies the session stores once a day, and no captured byte is lost. A session snapshot is
+  compressed an hour after it was written, and on a server the working copy of a client's transcript goes
+  after seven days without a new piece, once the stored snapshot is checked to hold the same bytes.
+  Before, both stores only grew, and every `kelmo backup` copied the snapshots uncompressed. Kelmo before
+  0.3.6 does not read the compressed files: run `gunzip` on them before you go back to it.
+- `kelmo queue cancel OPERATION_ID... --reason TEXT` withdraws notes that wait for the editor or failed
+  there. Their text stays archived and searchable. A shared client cancels the notes it captured.
+  Before, a note in the queue could not be taken out.
+- `kelmo mark --fact KEY... --to PAGE` moves single facts to another registered page, in the same project
+  or another one, with their text and status. The note of the move names the record each fact cited before.
+- `kelmo remove --archive-text` archives the hand-written text of every removed page first, one searchable
+  note per page. Such a plan loses nothing, so a shared client with requester authority may apply it.
+- `batch_note_seconds` in the executor configuration (default 0) gives a batch more time for every note
+  after the first, up to 840 seconds in all.
+
+### Changed
+
+- A batch the executor does not answer, most often because its time ran out, is asked again with two notes
+  fewer: 8, 6, 4, 2, then one at a time. Before, all its notes were sent one by one at once.
+- `kelmo merge` takes pages that hold a narrative. The narrative goes to the kept page with its text and
+  evidence. Before, such a page could not be merged.
+- `memory_list` returns the start of each text (`preview`) and its length (`content_chars`) in place of the
+  whole text. Pass `full=true` for the texts, or read one record with `memory_get`.
+- A publication takes less time: on a wiki of 900 pages and 12,000 facts it went from 41 to 17 seconds on
+  the same machine. The published bytes are the same.
+- `kelmo remove` refuses a page that the controller enrollment holds, as `kelmo move` and `kelmo merge` do.
+
+### Fixed
+
+- On a shared client, `remove`, `move` and `merge` with `--apply` wait up to 10 minutes for the answer.
+  Before, they gave up at the client's ordinary timeout and reported `E_TRANSPORT` although the server
+  published the change.
+- Notes are published in the order they were captured, also when the clock steps back between two of them.
+- A note sent again after it was cancelled or its record forgotten is refused with `E_STATE` until it gets a
+  new `--idempotency-key`. Before, the answer said it was accepted and nothing was published.
+- A note that a crashed pass held can be cancelled or forgotten at once. Before, `kelmo forget` refused it
+  until the next pass.
+- A hook on a shared client no longer waits while `remove`, `move` or `merge` waits for its publication.
+
 ## [0.3.5] - 2026-12-10
 
 ### Added

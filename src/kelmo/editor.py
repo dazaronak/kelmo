@@ -2425,7 +2425,7 @@ class Editor:
         that note's refusal, as on the single path. A storage that cannot read the archive (`_read_archive`)
         is the vault's at any member, and ends the call before any row opens."""
         sources, dropped = {}, {}
-        registered = self._read_committed(lambda: self.service.knowledge.registry(generation))['pages']
+        registered = self._read_committed(lambda: self.service.knowledge.registry_view(generation))['pages']
         for index, operation_id in enumerate(live):
             try:
                 source = self._source(operation_id, origin, requests[operation_id].get('rule_change', False))
@@ -2614,7 +2614,7 @@ class Editor:
         # Why the conversation ended before its rounds ran out, when it did: the executor produced nothing,
         # or it asked for something no further round can serve. Either is the conversation's end, not a
         # refusal of any note in it (see the return below).
-        ended = None
+        ended, ended_code = None, 'E_PROPOSAL'
         # An earlier park's refusal is the first thing the model reads; it is not one of this batch's repairs.
         hinted = [requests[operation_id]['hint'] for operation_id in live if requests[operation_id].get('hint')]
         # The refusal the next round carries: the last one this conversation was given, whether it spent a
@@ -2761,6 +2761,7 @@ class Editor:
             if outcome.kind == 'failure':
                 ended = ('the editor executor produced no proposal (' + outcome.error_code + '): '
                          + (outcome.reason or outcomes.cause(outcome.error_code)))
+                ended_code = outcome.error_code
                 break
             if outcome.kind in ('open_work', 'open_works'):
                 # The batch opens every page the answer names, in the round it names them: one page per
@@ -2907,6 +2908,7 @@ class Editor:
                 'budget': _budget_observation(view, budget), 'link_pages': link_pages, 'new_work': opened,
                 'receipts': {}, 'trail': trail,
                 'exhausted': ended or 'the batch spent its ' + str(rounds) + ' rounds with no proposal',
+                'exhausted_code': ended_code,
                 'alone': [operation_id for operation_id in live if operation_id in sources]}
 
     @staticmethod
@@ -3467,7 +3469,7 @@ class Editor:
                 self._note_unsettled(operation_id, observation, dispositions[operation_id])
                 continue
             dispositions[operation_id] = (
-                {'disposition': 'alone', 'code': 'E_PROPOSAL',
+                {'disposition': 'alone', 'code': observation.get('exhausted_code') or 'E_PROPOSAL',
                  'reason': (reason if reason is not None else
                             'the batch conversation ended with nothing proposed ('
                             + str(exhausted)[:_ENDED_SHOWN] + ')' if exhausted else
@@ -3664,7 +3666,7 @@ class Editor:
     def _renew(self, operation_id, token):
         """Extend this attempt's lease before each executor call; a lost lease stops the attempt.
 
-        The built-in CLI executor honors the 600 s bound (daemon.validate_timeout), shorter than the
+        The built-in CLI executor honors the 840 s bound (daemon.BATCH_TIMEOUT_CEILING), shorter than the
         900 s lease. A custom ModelExecutor must honor its own deadline, also shorter than the lease.
         The token prevents duplicate publication; it does not bound extra model calls made by an
         unbounded plugin.
@@ -4086,7 +4088,7 @@ class Editor:
         def stop(code, message):
             self._retryable(operation_id, source_id, code, message)
 
-        pinned = self._read_vault(lambda: reader.registry(generation)['pages'], stop)
+        pinned = self._read_vault(lambda: reader.registry_view(generation)['pages'], stop)
         baselines = {}
         for target, (current, _) in sorted(changes.items()):
             committed = (self._read_vault(lambda: reader.page(target, generation).content, stop)

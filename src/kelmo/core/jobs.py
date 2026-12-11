@@ -14,6 +14,7 @@ Kinds:
   backfill   vectors for chunks that have none
   reembed    vectors again for the configured model
   graph      rebuild the wiki graph index
+  sessions   compress settled session snapshots and drop idle spools (session_storage)
 """
 import json
 import os
@@ -27,12 +28,14 @@ from pathlib import Path
 from .. import stopping
 from ..errors import KelmoError, Stopping
 
-KINDS = ('worker', 'dream', 'backfill', 'reembed', 'graph')
+KINDS = ('worker', 'dream', 'backfill', 'reembed', 'graph', 'sessions')
 DEFAULT_POLL_SECONDS = 5.0
 DREAM_HOUR = 3
 DREAM_WAITING_NOTES = 20
 BACKFILL_FIRST_SECONDS = 300
 BACKFILL_SECONDS = 600
+SESSIONS_FIRST_SECONDS = 600
+SESSIONS_SECONDS = 86400
 BACKFILL_BATCH = 16
 # One provider batch per archive call: the archive has one write lane, and a longer step would hold every
 # capture behind it. Between steps the job rests in proportion to the step, as the offline backfill does.
@@ -93,6 +96,7 @@ class Jobs:
         self._sequence = 0
         self._backfill_due = self.clock() + BACKFILL_FIRST_SECONDS
         self._backfill_scheduled = False
+        self._sessions_due = self.clock() + SESSIONS_FIRST_SECONDS
         self._gate_until = 0.0
 
     def should_stop(self):
@@ -441,6 +445,17 @@ class Jobs:
         with self.step():
             return self.storage.writer.graph_rebuild()
 
+    def _sessions(self, options):
+        from ..session_storage import tidy
+        # A fence ends the pass at the next file: what is copied behind it must not change.
+        report = tidy(self.storage.writer.config, step=self.step, clock=self.clock,
+                      should_stop=lambda: self.should_stop() or self._fenced())
+        if any(report.values()):
+            print('kelmo: session stores: {compressed} snapshots compressed, {spools_removed} idle spools removed, '
+                  '{bytes_freed} bytes freed, {failed} files left as they are'.format(**report),
+                  file=sys.stderr, flush=True)
+        return report
+
     # --- schedule ----------------------------------------------------------------------------------------
 
     def _today(self):
@@ -697,6 +712,8 @@ class Jobs:
             self._backfill_scheduled = True
             if not self._background('backfill', {'scheduled': True}):
                 self._backfill_scheduled = False
+        if self.clock() >= self._sessions_due and self._background('sessions', {'scheduled': True}):
+            self._sessions_due = self.clock() + SESSIONS_SECONDS
 
     def _background(self, kind, options):
         """Starts a job thread unless one of its kind runs or the core is about to restart; True when started."""

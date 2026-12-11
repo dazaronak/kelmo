@@ -7,7 +7,6 @@ No second registry, journal, lock or publisher is created here.
 """
 from __future__ import annotations
 
-import copy
 import fcntl
 import json
 import time
@@ -203,7 +202,7 @@ class StateCoordinator:
                                                           evidence.evidence.content_sha256):
             raise KelmoError('E_RECEIPT', 'The owning source differs from its archived evidence.')
         history = self.journal.action_history(action_id) if action_id is not None else ()
-        return ActionFrame(row['operation_id'], evidence, owner, source, trusted, copy.deepcopy(registry),
+        return ActionFrame(row['operation_id'], evidence, owner, source, trusted, pages.registry_copy(registry),
                            row['created_at'], history)
 
     def apply_action(self, update, origin, idempotency_key, decide):
@@ -493,7 +492,7 @@ class StateCoordinator:
                     raise KelmoError('E_CONFLICT', 'The prepared action cannot be published: ' + str(error)
                                     + ' Its intent stays pending until the page is repaired.') from error
         generation = self._generation()
-        if self.service.knowledge.registry(generation)['actions'].get(intent['action_id']) != intent['record']:
+        if self.service.knowledge.registry_view(generation)['actions'].get(intent['action_id']) != intent['record']:
             raise KelmoError('E_PUBLICATION', 'The committed generation lacks the prepared action record.')
         receipt = OperationReceipt(operation_id, intent['idempotency_key'], intent['source_id'], 'published',
                                    (EvidenceRef.from_dict(intent['evidence_ref']),), intent['expected_revision'],

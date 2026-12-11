@@ -410,7 +410,7 @@
     }
   },
   {
-    "description": "List visible records by filter alone, without ranking: kind, domain, project, tags (all must\nhold), since/until (YYYY-MM-DD, the fact's date, else its storage date) and machine_tag. limit is\nat most 500; page with offset.",
+    "description": "List visible records by filter alone, without ranking: kind, domain, project, tags (all must\nhold), since/until (YYYY-MM-DD, the fact's date, else its storage date) and machine_tag. Each\nrecord carries the start of its text (preview) and its length (content_chars); read one whole\nwith memory_get(id, full=true), or pass full=true here for every text. limit is at most 500; page\nwith offset.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -418,6 +418,17 @@
           "anyOf": [
             {
               "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "full": {
+          "anyOf": [
+            {
+              "type": "boolean"
             },
             {
               "type": "null"

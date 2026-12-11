@@ -328,6 +328,66 @@ def single_texts(model):
     return [job.payload['source']['text'] for job in model.jobs if 'source' in job.payload]
 
 
+class Unanswered(BatchModel):
+    """The batch replay of a model that runs out of time on more than `most` notes."""
+
+    def __init__(self, world, most):
+        super().__init__(world)
+        self.most = most
+
+    def execute(self, job):
+        from kelmo.executor import ModelOutcome
+        if len(job.payload.get('sources') or ()) > self.most:
+            self.jobs.append(job)
+            return ModelOutcome('failure', error_code='E_EXECUTOR', reason='Executor timed out.')
+        return super().execute(job)
+
+    def asked(self):
+        return [[block['text'].strip() for block in job.payload['sources']] if 'sources' in job.payload
+                else job.payload['source']['text'].strip() for job in self.jobs]
+
+
+@pytest.mark.parametrize('most, sizes', [(4, [8, 6, 4, 4, 1]), (2, [8, 6, 4, 2, 2, 2, 2, 1]),
+                                         (1, [8, 6, 4, 2] + [1] * 9)])
+def test_a_batch_the_model_does_not_answer_loses_its_two_newest_notes(world, most, sizes):
+    """Nine waiting notes at a ceiling of eight: the notes keep their order, none is charged, and the size that
+    worked is kept for the rest of the pass."""
+    from kelmo.creation import _parked, apply_pending
+    editor_mode(world, max_sources=8)
+    texts = notes(9)
+    ids = capture(world, texts)
+    model = Unanswered(world, most)
+    report = apply_pending(world.service, model)
+    assert report['applied'] == ids and report['waiting'] == {} and not report['skipped']
+    asked = model.asked()
+    assert [len(item) if isinstance(item, list) else 1 for item in asked] == sizes
+    assert asked[:2] == [texts[:8], texts[:6]]
+    assert all(_parked(world.service.trace(operation_id))[:2] == (0, 0) for operation_id in ids)
+
+
+def test_a_ready_pass_finishes_the_notes_of_a_batch_it_made_smaller(world):
+    from kelmo.creation import apply_pending
+    editor_mode(world, max_sources=4, ready=4)
+    ids = capture(world, notes(5))
+    report = apply_pending(world.service, Unanswered(world, 2), ready=True)
+    assert report['applied'] == ids[:4] and report['waiting'] == {'app': 1}
+
+
+def test_a_batch_gets_more_time_than_one_note_and_its_command_is_told(monkeypatch):
+    from types import SimpleNamespace
+    from kelmo import creation
+    calls = []
+    monkeypatch.setattr(creation, 'execute', lambda argv, payload, *, timeout: calls.append(
+        (timeout, payload.get('deadline_seconds'))) or {'unresolved': True})
+    executor = creation.CommandExecutor(['/bin/true'], 600, note_seconds=30)
+    for sources in (None, [{}], [{}] * 2, [{}] * 8, [{}] * 20):
+        payload = {} if sources is None else {'sources': sources}
+        executor.execute(SimpleNamespace(payload=payload, task='edit_pages', conversation=None))
+    creation.CommandExecutor(['/bin/true'], 600).execute(
+        SimpleNamespace(payload={'sources': [{}] * 8}, task='edit_pages', conversation=None))
+    assert calls == [(600, None), (600, None), (630, 630), (810, 810), (840, 840), (600, None)]
+
+
 def test_a_cross_source_collision_sends_the_later_note_alone_in_the_same_pass_uncharged(world):
     """Two notes of a batch claim one fact key. The earlier one publishes it; the later one never had a turn
     that would have shown it that claim, so it is no refusal of it: the same pass consults it alone, and it

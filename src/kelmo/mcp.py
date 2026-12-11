@@ -320,13 +320,16 @@ def server(root, service=None, *, report_timings=False, registry=None):
                     tags: list[str] | None = None, since: str | None = None, until: str | None = None,
                     machine_tag: str | None = None, limit: int = 50, offset: int = 0,
                     order_by: Literal['created_at', 'updated_at', 'valid_from'] = 'created_at',
-                    order: Literal['asc', 'desc'] = 'desc') -> dict:
+                    order: Literal['asc', 'desc'] = 'desc', full: bool | None = None) -> dict:
         """List visible records by filter alone, without ranking: kind, domain, project, tags (all must
-        hold), since/until (YYYY-MM-DD, the fact's date, else its storage date) and machine_tag. limit is
-        at most 500; page with offset."""
+        hold), since/until (YYYY-MM-DD, the fact's date, else its storage date) and machine_tag. Each
+        record carries the start of its text (preview) and its length (content_chars); read one whole
+        with memory_get(id, full=true), or pass full=true here for every text. limit is at most 500; page
+        with offset."""
         return handler('memory_list', 'memory_list', dict(
             kind=kind, domain=domain, project=project, tags=tags, since=since, until=until,
-            machine_tag=machine_tag, limit=limit, offset=offset, order_by=order_by, order=order))
+            machine_tag=machine_tag, limit=limit, offset=offset, order_by=order_by, order=order,
+            full=full))
 
     @tool
     def memory_stats() -> dict:
@@ -505,6 +508,9 @@ def _observed(arguments):
     if not isinstance(value, str):
         raise KelmoError('E_INPUT', 'observed_at must be an ISO timestamp with a timezone.', 2)
     return value
+
+
+PREVIEW_CHARS = 200
 
 
 def _original(service, row):
@@ -721,7 +727,9 @@ def _list(service, arguments, _key):
     from .archive_adapter import LocalArchiveAdapter
     from .server import filtered_list
     _allowed(arguments, ('kind', 'domain', 'project', 'tags', 'since', 'until', 'machine_tag', 'limit', 'offset',
-                         'order_by', 'order'))
+                         'order_by', 'order', 'full'))
+    if type(arguments.get('full', False)) is not bool:
+        raise KelmoError('E_INPUT', 'full must be true or false.', 2)
     filters = _filters(arguments)
     options = (arguments.get('limit', 50), arguments.get('offset', 0), arguments.get('order_by', 'created_at'),
                arguments.get('order', 'desc'))
@@ -731,7 +739,18 @@ def _list(service, arguments, _key):
         result = service.archive_api.list_filtered(filters, *options)
     else:
         raise KelmoError('E_CAPABILITY', 'This archive adapter has no filtered listing.')
-    return dict(result, items=[_original(service, item) for item in result['items']])
+    items = [_original(service, item) for item in result['items']]
+    return dict(result, items=items if arguments.get('full') else [_preview(item) for item in items])
+
+
+def _preview(record):
+    """A listed record with the start of its text on one line and its length in place of the text."""
+    text = record['content']
+    start = ' '.join(text[:2 * PREVIEW_CHARS].split())
+    if len(start) > PREVIEW_CHARS or len(text) > 2 * PREVIEW_CHARS:
+        start = start[:PREVIEW_CHARS].rstrip() + '…'
+    return {**{key: value for key, value in record.items() if key != 'content'},
+            'preview': start, 'content_chars': len(text)}
 
 
 def _update(service, arguments, idempotency_key):

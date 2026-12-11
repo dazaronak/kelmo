@@ -13,13 +13,13 @@ captured against the old revision conflicts instead of silently dropping the rol
 """
 from __future__ import annotations
 
-import copy
 import base64
 from collections import OrderedDict
 from contextlib import contextmanager
 import hashlib
 import json
 import os
+import pickle
 import posixpath
 from pathlib import Path, PurePosixPath
 import re
@@ -239,6 +239,11 @@ def validate_pages(pages, facts):
     return pages
 
 
+def registry_copy(registry):
+    """A private copy of a registry, or of any plain JSON value: what `copy.deepcopy` gives, several times faster."""
+    return pickle.loads(pickle.dumps(registry, pickle.HIGHEST_PROTOCOL))
+
+
 def action_targets(registry, action):
     """Registered pages that show one accepted action; derived from the single registry, never stored.
 
@@ -316,7 +321,7 @@ def _check_markers(target, text):
 
 def _link(target, other, registry):
     entry = registry['pages'][other]
-    relative = posixpath.relpath(other, posixpath.dirname(target) or '.')
+    relative = posixpath.relpath('/' + other, posixpath.dirname('/' + target))
     return '[' + entry['title'].replace('[', '(').replace(']', ')') + '](' + relative + ')'
 
 
@@ -397,9 +402,27 @@ def _feature_panel(entry, actions):
     return lines
 
 
-def _narrative_region(entry, registry):
-    items = sorted((key, value) for key, value in registry['narratives'].items()
-                   if value['page_id'] == entry['page_id'])
+class RenderIndex:
+    """What each page shows, read from the registry once: rendering a wiki would otherwise search every fact,
+    action and narrative again for every page. It describes the registry as it was when it was built."""
+
+    def __init__(self, registry):
+        entries = registry['pages']
+        self.by_id = {entry['page_id']: target for target, entry in entries.items()}
+        self.features = {entry['page_id']: target for target, entry in entries.items()
+                         if entry['layout'] == 'feature'}
+        self.facts, self.actions, self.narratives = {}, {}, {}
+        for _, fact in sorted(registry['facts'].items()):
+            self.facts.setdefault(fact['target'], []).append(fact)
+        for _, action in sorted(registry['actions'].items()):
+            for target in action_targets(registry, action):
+                self.actions.setdefault(target, []).append(action)
+        for key, narrative in sorted(registry['narratives'].items()):
+            self.narratives.setdefault(narrative['page_id'], []).append((key, narrative))
+
+
+def _narrative_region(entry, index):
+    items = index.narratives.get(entry['page_id'])
     if not items:
         return None
     parts = ['## Explanation']
@@ -419,24 +442,21 @@ def _narrative_region(entry, registry):
     return NARRATIVE_START + '\n\n' + '\n\n'.join(parts) + '\n\n' + NARRATIVE_END
 
 
-def _kb_region(target, registry):
+def _kb_region(target, registry, index):
     entry = registry['pages'][target]
     layout = entry['layout']
-    by_id = {value['page_id']: key for key, value in registry['pages'].items()}
     # A retired exact record may leave an ordinary page, never a person page and never a mandatory
     # or protected record: those pages are delivered whole as mandatory, so their text must be there.
-    facts = [fact for _, fact in sorted(registry['facts'].items()) if fact['target'] == target
-             and (layout == 'person' or fact.get('mandatory') or fact.get('protected')
-                  or fact['status'] != 'retired' or fact['evidence_resolution'] != 'exact')]
-    shown = [action for _, action in sorted(registry['actions'].items())
-             if target in action_targets(registry, action)]
-    features = {value['page_id']: key for key, value in registry['pages'].items() if value['layout'] == 'feature'}
+    facts = [fact for fact in index.facts.get(target, ())
+             if layout == 'person' or fact.get('mandatory') or fact.get('protected')
+             or fact['status'] != 'retired' or fact['evidence_resolution'] != 'exact']
+    shown = index.actions.get(target, ())
     panel = [action for action in shown if action['subject_kind'] == 'feature' and action['subject_id'] == entry['page_id']]
     mapped = [action for action in shown if action['subject_kind'] == 'feature' and action not in panel]
     general = [_general_sentence(action) for action in shown if action['subject_kind'] != 'feature']
     # Every layout shows exactly its registered links; navigation adoption derived (hub, index,
     # parent, child and backlink relationships) is recorded in `links`, not added here.
-    links = sorted({by_id[page_id] for page_id in entry['links'] if page_id in by_id})
+    links = sorted({index.by_id[page_id] for page_id in entry['links'] if page_id in index.by_id})
     navigation = ['- ' + _link(target, other, registry) for other in links]
     sections = {name: [] for name in V3_HEADINGS[layout]}
 
@@ -447,7 +467,7 @@ def _kb_region(target, registry):
         return result
 
     def table(actions):
-        return _map_rows(target, actions, registry, features) if actions else []
+        return _map_rows(target, actions, registry, index.features) if actions else []
 
     if layout == 'person':
         sections['Mandatory rules'] = [_fact_row(f) for f in facts if f['protected']]
@@ -505,6 +525,12 @@ def owned_heading(text):
     return title
 
 
+def carried_header(text):
+    """The frontmatter a page brought into the registry, which no publisher wrote, or ''."""
+    header = leading_header(text)
+    return '' if _contract_header(header) else header
+
+
 def unmanaged_text(text):
     """A page's own text: everything but its frontmatter, a publisher-generated H1 and the kb and narrative
     regions, which the publisher renders from registry entities. A region with ambiguous markers stays in."""
@@ -519,8 +545,9 @@ def unmanaged_text(text):
     return body.strip()
 
 
-def render_v3_page(target, existing, registry):
-    """One page: managed frontmatter, kb and narrative regions; every other byte is kept.
+def render_v3_page(target, existing, registry, index=None):
+    """One page: managed frontmatter, kb and narrative regions; every other byte is kept. A caller that renders
+    many pages of one registry passes its `RenderIndex`.
 
     A new page is generated whole. An existing page keeps its unmanaged bytes. Its header is
     replaced only when it is already a contract header, or when explicit adoption recorded these
@@ -529,8 +556,9 @@ def render_v3_page(target, existing, registry):
     """
     entry = registry['pages'][target]
     header = frontmatter(target, entry)
-    kb = _kb_region(target, registry)
-    narrative = _narrative_region(entry, registry)
+    index = index or RenderIndex(registry)
+    kb = _kb_region(target, registry, index)
+    narrative = _narrative_region(entry, index)
     if existing is None:
         text = header + '\n# ' + entry['title'] + '\n\n' + kb + '\n'
         return text + ('\n' + narrative + '\n' if narrative else '')
@@ -908,7 +936,7 @@ class KnowledgeReader:
 
     def registry(self, generation):
         """The exact registry one reachable generation pins; a copy, never a write handle."""
-        return copy.deepcopy(self._pinned(generation)['registry'])
+        return registry_copy(self._pinned(generation)['registry'])
 
     def registry_view(self, generation):
         """The registry one generation pins, shared by the whole process and never to be changed; for lookups

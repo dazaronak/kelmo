@@ -462,9 +462,9 @@ def test_an_older_note_failed_on_a_held_lock_is_waited_for(world):
     newer = world.service.create('Exports run at 16:00.', project='app', selected=[FEATURE])
     world.service.run(newer['id'])
     world.service.journal.stage(older['id'], 'failed', terminal=True, error_code='E_BUSY')
-    assert [row['id'] for row in notes_in_intake(world.service, newer['created_at'])] == [older['id']]
+    assert [row['id'] for row in notes_in_intake(world.service, newer['id'])] == [older['id']]
     world.service.journal.stage(older['id'], 'failed', terminal=True, error_code='E_INPUT')
-    assert notes_in_intake(world.service, newer['created_at']) == [], 'a final refusal holds nothing back'
+    assert notes_in_intake(world.service, newer['id']) == [], 'a final refusal holds nothing back'
     assert apply_pending(world.service, echo_export(world))['applied'] == [newer['id']]
 
 
@@ -800,6 +800,21 @@ def refused_note(world, text, code='E_PROPOSAL'):
         states.append(row['state'])
         if row['state'] != 'parked':
             return operation['id'], token, keys, states
+
+
+def test_a_clock_that_steps_back_between_two_captures_changes_no_order(world):
+    from kelmo.creation import notes_in_intake, pending_operations
+    nightly(world)
+    first = world.service.create('Exports run at 23:50.', project='app', selected=[FEATURE])
+    second = world.service.create('Exports run at 23:55.', project='app', selected=[FEATURE])
+    with world.service.journal.conn as connection:
+        connection.execute("UPDATE operations SET created_at='2026-01-01T00:00:00+00:00' WHERE id=?", (second['id'],))
+    assert [row['id'] for row in notes_in_intake(world.service, second['id'])] == [first['id']]
+    assert notes_in_intake(world.service, first['id']) == []
+    assert world.service.queued() == [first['id'], second['id']]
+    for operation in (first, second):
+        world.service.run(operation['id'])
+    assert [row['id'] for row, _request in pending_operations(world.service)] == [first['id'], second['id']]
 
 
 def test_a_retried_note_gets_its_charged_attempts_back(world):

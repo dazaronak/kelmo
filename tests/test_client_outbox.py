@@ -57,6 +57,25 @@ def test_offline_outbox_survives_restart(shared):
     assert origin['authority_id'] == shared.world.bindings.authority_id
 
 
+@pytest.mark.parametrize('here', [True, False], ids=['from-here', 'on-the-server'])
+def test_a_cancelled_note_is_not_answered_as_accepted_when_sent_again(shared, here):
+    from kelmo.client import ClientService
+    from kelmo.errors import KelmoError
+    page = {'project': 'app', 'selected': ['projects/app/design-review.md']}
+    service = ClientService(shared.client())
+    sent = service.create('Exports run at 23:50.', **page)
+    ran = shared.hub.session('mac-a').service.run(sent['operation']['id'])
+    assert ran['archive_id'], ran
+    assert service.create('Exports run at 23:50.', **page) == sent
+    canceller = service if here else shared.hub.session('mac-a').service
+    assert canceller.cancel_notes([sent['operation']['id']], reason='Wrong.')['cancelled'] == [sent['operation']['id']]
+    with pytest.raises(KelmoError) as refused:
+        service.create('Exports run at 23:50.', **page)
+    assert refused.value.code == 'E_STATE' and 'new idempotency key' in str(refused.value)
+    again = service.create('Exports run at 23:50.', **page, idempotency_key='again')
+    assert again['operation']['id'] != sent['operation']['id']
+
+
 def test_wait_observes_worker_without_enqueuing_process(shared, monkeypatch):
     from kelmo.client import ClientService
     client = shared.client()
@@ -1087,6 +1106,7 @@ def test_a_spool_recreated_from_its_start_keeps_the_session_generation(shared, t
     assert earlier['outcome']['generation'] == 1 and earlier['outcome']['job_id']
     [spool] = list((Config.load(shared.world.root).state / 'client-sessions').rglob('*.jsonl'))
     spool.unlink()
+    monkeypatch.setattr('kelmo.server._restore_spool', lambda *_args: None)  # as a server before 0.3.6
     grown = first + _transcript([_user('Written after the spool was removed.')])
     source.write_bytes(grown)
     hook(client, 'session-checkpoint', payload, 'claude')
@@ -1554,3 +1574,42 @@ def test_an_outbox_head_waiting_over_an_hour_is_named(tmp_path):
         assert '2 write(s)' in warning and 'key-1' in warning and 'E_BUSY' in warning
     finally:
         outbox.close()
+
+
+@pytest.mark.parametrize('concurrent', [True, False])
+def test_a_page_command_waits_for_its_publication_and_not_the_profile_timeout(shared, monkeypatch, concurrent):
+    """A publication outlasts the timeout of an ordinary request; over a channel that carries several requests the
+    client's lock is free while the answer is awaited."""
+    import threading
+    from kelmo.client import PUBLICATION_SECONDS, ClientService, StdioChannel
+    client = shared.client()
+    seen = []
+
+    class Channel(StdioChannel):
+        def __init__(self):
+            self.timeout = None
+
+        def request(self, frame, timeout=None):
+            free = []
+
+            def take():
+                free.append(client._lock.acquire(blocking=False))
+                if free[0]:
+                    client._lock.release()
+            other = threading.Thread(target=take)
+            other.start()
+            other.join()
+            seen.append((round(timeout if concurrent else self.timeout), free[0]))
+            return {'protocol': 'kelmo-client/1', 'request_id': frame['request_id'], 'ok': True, 'result': {}}
+    channel = Channel()
+    channel.concurrent = concurrent
+    client.server = {'operations': ['move']}
+    monkeypatch.setattr(client, '_connect', lambda: channel)
+    monkeypatch.setattr(client, 'flush', lambda: None)
+    service = ClientService(client)
+    plan = {'apply': True, 'plan_sha256': 'f' * 64}
+    assert service.move_pages(['a.md'], 'b', **plan) == {}
+    with client.deadline(30):
+        service.move_pages(['a.md'], 'b', **plan)
+    assert seen == [(PUBLICATION_SECONDS, concurrent), (30, concurrent)]
+    assert client.remaining() == client.profile.timeout_seconds

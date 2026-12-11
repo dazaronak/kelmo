@@ -50,8 +50,10 @@ def hook_waits(core, argv, monkeypatch, timeout=GRANT):
         command.join(10)
 
 
-@pytest.mark.parametrize('argv', [['status'], ['client', 'status']], ids=['status', 'client-status'])
-def test_a_hook_gets_the_outbox_while_a_status_command_waits(edge, monkeypatch, argv):
+@pytest.mark.parametrize('argv', [
+    ['status'], ['client', 'status'], ['queue', 'cancel', 'op', '--reason', 'r'],
+    ['remove', 'a.md', '--apply', '--plan-sha256', 'f' * 64]], ids=['status', 'client-status', 'cancel', 'remove'])
+def test_a_hook_gets_the_outbox_while_a_command_waits_for_the_server(edge, monkeypatch, argv):
     core, _client, _ = edge
     waited = hook_waits(core, argv, monkeypatch)
     assert waited is not None, f'the hook waited for `kelmo {" ".join(argv)}`'
@@ -339,7 +341,7 @@ def test_a_deadline_that_passes_while_waiting_for_the_turn_leaves_the_channel_op
         channel = client._channel
         real = client.remaining
 
-        def remaining():
+        def remaining(longest=None):
             if client._turn_for(channel)._is_owned():
                 raise Unbound('E_TRANSPORT', 'The deadline passed before the shared kelmo server answered.')
             return real()
@@ -420,11 +422,11 @@ def test_two_borrowed_status_commands_at_once_leave_standard_output_alone(monkey
     original = sys.stdout
 
     def first():
-        cli.borrowed_read_only(['status'])
+        cli.leaves_outbox_free(['status'])
         a_done.set()
 
     one = threading.Thread(target=first, name='first', daemon=True)
-    two = threading.Thread(target=lambda: cli.borrowed_read_only(['status']), name='second', daemon=True)
+    two = threading.Thread(target=lambda: cli.leaves_outbox_free(['status']), name='second', daemon=True)
     one.start()
     assert a_in.wait(5)
     two.start()
@@ -596,9 +598,9 @@ def test_a_borrowed_parse_leaves_standard_error_to_other_threads(monkeypatch, ca
 
     monkeypatch.setattr(cli, 'build_parser', build_parser)
     original = sys.stderr
-    assert cli.borrowed_read_only(['status']) is True
+    assert cli.leaves_outbox_free(['status']) is True
     assert seen == [original], 'standard error was swapped during the parse'
-    assert cli.borrowed_read_only(['client', 'no-such-action']) is False
+    assert cli.leaves_outbox_free(['client', 'no-such-action']) is False
     assert capsys.readouterr().err == ''
 
 
@@ -640,7 +642,7 @@ def test_a_command_that_does_not_parse_is_not_a_status_read():
     """It goes on to the borrowed run, which refuses it under the owner lock with the command's own error."""
     for argv in (['no-such-command'], ['client', 'status', '--no-such-option']):
         try:
-            answer = cli.borrowed_read_only(argv)
+            answer = cli.leaves_outbox_free(argv)
         except Exception as error:  # noqa: BLE001 - the answer under test, whatever it is
             answer = error
         assert answer is False, (argv, answer)
