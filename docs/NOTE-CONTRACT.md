@@ -105,7 +105,7 @@ one publication. It takes two kinds of target:
 
 - an unregistered file. It must be committed and unedited. The registry does not
   change. The whole file is hand-written text, so the command asks for
-  `--accept-text-loss`.
+  `--archive-text` or `--accept-text-loss`.
 - a registered page with no fact and no narrative. Its entry leaves the registry
   and its ID leaves the links of other pages. The path stays reserved for good:
   the registry keeps a record of the removal, no later page can take the name,
@@ -120,6 +120,17 @@ accepts that hand-written text of other files keeps links to a removed page.
 `--accept-text-loss` accepts the loss of hand-written text: an unregistered
 file, or the own text of a registered page. Both cover every page of the
 command.
+
+`--archive-text` keeps that text instead: each page or file that has any is
+archived first as one note, word for word, under a heading that names its old
+path and with the tag `wiki-removed`. The notes are evidence only, so none of
+them waits for the editor, and `memory_search` finds them. The answer lists
+them under `archived`. The YAML header a page had before Kelmo managed it goes
+into the note too. Nothing is lost then, so a shared client with requester
+authority may apply the plan. A file that is not UTF-8 text is refused.
+
+A page that is a subject of the controller enrollment, links to one or is
+enrolled with a repository is not removed, as it is not moved or merged.
 
 The preview runs the checks of the publication up to the write. It lists every
 refusal at once, each with the page it concerns; a plan with a refusal has no
@@ -167,7 +178,7 @@ merged facts itself and signs for them:
 
 1. `kelmo merge PAGE... --into PAGE` lists every fact of the pages that leave
    (`facts`) and of the page that stays (`into_facts`), each with its text,
-   status and revision.
+   status and revision. It also lists their narratives (`narratives`).
 2. The session writes a JSON merge file and previews it with `--file
    MERGE_FILE`. The preview checks the file and prints a `plan_sha256`.
 3. The same command with `--apply --plan-sha256 PLAN_SHA256` publishes.
@@ -194,12 +205,14 @@ folds only into open work, and closing it is a change for an ordinary note. The
 merge file is archived as a note; every fact the merge changed cites it, and
 the attestation is in it. Then the pages that leave are removed, and their
 paths, with every older path that redirected to them, redirect to the kept
-page.
+page. A narrative of a page that leaves goes to the kept page with its text and
+evidence. It is marked stale when the merge changed a fact it depends on, as
+after any edit of that fact.
 
 A merge takes 1 to 20 pages of the project of the kept page; a page of another
 project is moved there first. It refuses a project map or a person page on
 either side, a kept page that is a subject of the controller enrollment, a protected rule among the facts, and a page that leaves while it
-holds a narrative, has child pages, is a subject of the controller enrollment
+has child pages, is a subject of the controller enrollment
 or links to one, is enrolled with a repository, is linked from a person page, indexes a fact of another page or is selected for
 HOT in `kelmo.toml`. It also refuses while a waiting note selects any page of
 the merge, the kept page included. Open work stays only on a work page. A fact
@@ -224,6 +237,12 @@ The editor takes no part, and no note waits in its queue:
 - `kelmo mark PAGE... --status shipped|retired` closes every open fact of the
   work pages, so they leave WIP and Backlog.
 - `kelmo mark --fact KEY... --status STATUS` changes only the named facts.
+- `kelmo mark --fact KEY... --to PAGE` moves the named facts to another
+  registered page, of the same project or another one, with their text and
+  status. With `--status` it changes the status in the same step. An open fact
+  moves only to a work page, and no fact moves to a person page. A fact whose
+  wikilink would not reach the same page from its new place is refused; give
+  that link its full path first.
 - `kelmo mark PAGE... --priority H1|H2|H3|none` sets or clears the priority.
 - `kelmo mark --unlink PATH...` drops the link markup of every fact that links an
   unregistered file (`[[a/b|label]]` becomes `label`, `[[a/b]]` becomes `b`), so
@@ -235,23 +254,25 @@ The editor takes no part, and no note waits in its queue:
   because `kelmo remove` counts them too.
 
 Every form needs `--reason`. Without `--apply` the command previews: every fact
-and page change, what is skipped and why, and a `plan_sha256`. A protected rule,
-a person fact or page, and a fact with unresolved evidence are skipped and
-listed; they change through a note. `--apply --plan-sha256 PLAN_SHA256`
+and page change, what is skipped and why, and a `plan_sha256`. A protected
+rule, a person fact or page, and a fact with unresolved evidence are skipped
+and listed; they change through a note. `--apply --plan-sha256 PLAN_SHA256`
 publishes the plan in chunks the editor accepts in one declared proposal (at
 most 30 facts and 10 page changes, one project each). Each chunk is archived as
 an evidence note with the reason, the plan hash, the exact changes and the
-prior values, and every changed fact cites it. A retry reads the chunks back
-from the notes it already captured, so a crash or a lost answer finishes the
-same plan. The first refusal stops the apply; a new preview leaves out what is
-done. `kelmo mark` runs on the server host, not through a shared client.
+prior values, and every changed fact cites it. The note names the archive
+record each fact cited before. A retry reads the chunks back from the notes it
+already captured, so a crash or a lost answer finishes the same plan. The first
+refusal stops the apply; a new preview leaves out what is done. `kelmo mark`
+runs on the server host, not through a shared client.
 
 A fact change keeps the wikilinks its stored text already has, each at most as
 often as before, and never adds one; a change that leaves the text as it was
 is not checked again. This holds for every proposal, a model's included.
 
 On a server host, a command that archives a note has no origin of its own, so
-`kelmo merge --file ... --apply` and `kelmo mark --apply` take
+`kelmo merge --file ... --apply`, `kelmo mark --apply` and
+`kelmo remove --archive-text --apply` take
 `--as-client CLIENT`: an enrolled requester client in whose name the note is
 captured. A client that the profile on disk no longer enrolls, or one without
 requester authority, is refused. Without the option these applies refuse up

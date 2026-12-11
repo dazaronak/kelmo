@@ -99,6 +99,11 @@ RESERVED_INTAKE_PREFIXES = ('state-capture/', 'state-intake/')
 FAILED_OPERATIONS_REPORT = 20
 
 
+# The answer to a note sent again after it was cancelled or its record forgotten.
+WITHDRAWN = ('This note was sent before and then withdrawn (cancelled or forgotten). To send it again, give it a '
+             'new idempotency key.')
+
+
 def _busy(message):
     """A retryable refusal: the same call succeeds once what holds the note has let it go."""
     error = KelmoError('E_BUSY', message)
@@ -486,34 +491,40 @@ class Service:
                                       'and apply the plan_sha256 it prints.')
 
     def remove_pages(self, targets, *, apply=False, plan_sha256=None, accept_dangling_links=False,
-                     accept_text_loss=False, remote=False):
+                     accept_text_loss=False, archive_text=False, remote=False):
         """Remove unregistered wiki files and empty registered pages in one publication, without a model.
 
         Without `apply` this only reports the plan: its `plan_sha256`, or every refusal that stops it.
         With `apply` and that hash the worker lock is taken, every prepared intent finishes first, the
         plan is computed again and published only when it is still the reviewed one. A fact never
         leaves the registry: a page that holds one is refused. A plan this vault already published
-        answers as applied, with its commit, so a retry after a lost answer changes nothing. `remote`
-        marks a request from another machine: it applies only a plan that accepts no loss.
+        answers as applied, with its commit, so a retry after a lost answer changes nothing. With
+        `archive_text` the hand-written text of every removed page is archived first, one note per page.
+        `remote` marks a request from another machine: it applies only a plan that accepts no loss.
         """
         from .publication import coordinator_lock, recover_publications
         if (not isinstance(targets, (list, tuple)) or not targets or len(targets) > 100
                 or not all(isinstance(target, str) and target.strip() for target in targets)
                 or type(accept_dangling_links) is not bool or type(accept_text_loss) is not bool
-                or type(apply) is not bool):
+                or type(archive_text) is not bool or type(apply) is not bool):
             raise KelmoError('E_INPUT', 'Remove 1-100 wiki paths.')
+        if archive_text and accept_text_loss:
+            raise KelmoError('E_INPUT', 'Pass --archive-text to keep the text or --accept-text-loss to lose it, not '
+                                       'both.')
         _check_plan_hash(plan_sha256)
         if apply != (plan_sha256 is not None):
             raise KelmoError('E_INPUT', 'Apply a removal with both --apply and --plan-sha256 PLAN_SHA256, the '
                                        'value its preview printed; without them the command only previews.')
         names = _wiki_paths(targets)
         command = ' '.join(['kelmo remove', *names, *(['--accept-dangling-links'] if accept_dangling_links else []),
-                            *(['--accept-text-loss'] if accept_text_loss else [])])
+                            *(['--accept-text-loss'] if accept_text_loss else []),
+                            *(['--archive-text'] if archive_text else [])])
 
         def plan():
             return engine.removal_plan(self.root, names, waiting=self._waiting_targets(),
                                        accept_dangling_links=accept_dangling_links,
-                                       accept_text_loss=accept_text_loss)
+                                       accept_text_loss=accept_text_loss, archive_text=archive_text,
+                                       enrolled=self._enrolled_subjects())
 
         if not apply:
             current = plan()
@@ -522,21 +533,44 @@ class Service:
                 current['apply_on_server_host'] = bool(current['accepted_loss'])
             return dict(current, applied=False)
         self.archive_api.assert_writer()
+
+        def reviewed():
+            current, done = self._reviewed_plan(plan, plan_sha256, engine.REMOVAL_TRAILER, 'removal')
+            if current and remote and current['accepted_loss']:
+                raise KelmoError('E_ORIGIN', 'This plan accepts a loss (' + '; '.join(current['accepted_loss'])
+                                 + '), so it is applied on the server host only: ' + command
+                                 + ' --apply --plan-sha256 ' + plan_sha256)
+            return current, done
+        archived = {}
+        if archive_text:
+            # Before the lock, which an archival takes itself; the plan is checked again under it.
+            current, done = reviewed()
+            if done:
+                return done
+            for index, (target, note) in enumerate(engine.removal_notes(self.root, current).items()):
+                key = 'remove-' + engine.digest(engine.encoded([plan_sha256, target]))
+                operation = self._archived_evidence(note, f'remove-{plan_sha256[:12]}-{index}.md', key)
+                archived[target] = operation['archive_id']
         with coordinator_lock(self.config):
             recover_publications(self)
-            current, done = self._reviewed_plan(plan, plan_sha256, engine.REMOVAL_TRAILER, 'removal')
+            current, done = reviewed()
             if done:
                 return done
             if not current['files'] and not current['pages']:
                 return dict(current, applied=False)
-            if remote and current['accepted_loss']:
-                raise KelmoError('E_ORIGIN', 'This plan accepts a loss (' + '; '.join(current['accepted_loss'])
-                                 + '), so it is applied on the server host only: ' + command
-                                 + ' --apply --plan-sha256 ' + plan_sha256)
             from datetime import datetime, timezone
             commit = engine.remove_pages(self.root, current,
                                          removed_at=datetime.now(timezone.utc).isoformat(timespec='seconds'))
-        return dict(current, applied=True, commit=commit)
+        return dict(current, applied=True, commit=commit, **({'archived': archived} if archive_text else {}))
+
+    def _archived_evidence(self, note, filename, key):
+        """The archived operation of a note a page command writes as its evidence, captured once under `key`."""
+        operation = self.capture(note, filename, role='lead', intent='archive', idempotency_key=key)
+        if operation['durable_stage'] != 'archived':
+            operation = self.run(operation['id'])
+        if operation['durable_stage'] != 'archived' or not operation['archive_id']:
+            raise KelmoError('E_ARCHIVE', f'The note {filename} could not be archived; nothing more was published.')
+        return operation
 
     def _enrolled_subjects(self):
         """The controller's enrolled subjects a page command must leave in place; none without enrollment."""
@@ -653,16 +687,13 @@ class Service:
                 raise KelmoError('E_ORIGIN', 'This merge accepts a loss (' + '; '.join(current['accepted_loss'])
                                  + '), so it is applied on the server host only.')
             note = engine.merge_note(names, into, plan_sha256, merge_file, current['prepared'])
-            operation = self.capture(note, 'merge-' + plan_sha256[:12] + '.md', role='lead', intent='archive',
-                                     idempotency_key=key)
-            if operation['durable_stage'] != 'archived':
-                operation = self.run(operation['id'])
-            if operation['durable_stage'] != 'archived' or not operation['archive_id']:
-                raise KelmoError('E_ARCHIVE', 'The merge note could not be archived; nothing was published.')
-            published = self.propose_archived_note(operation['id'], current['prepared']['changes'],
-                                                   current['prepared']['checks'], application)
-            if not published['applied'] and not published['replayed']:
-                raise KelmoError('E_PROPOSAL', 'The merged facts were not published; nothing else changed.')
+            operation = self._archived_evidence(note, 'merge-' + plan_sha256[:12] + '.md', key)
+            changes = current['prepared']['changes']
+            if changes:
+                published = self.propose_archived_note(operation['id'], changes, current['prepared']['checks'],
+                                                       application)
+                if not published['applied'] and not published['replayed']:
+                    raise KelmoError('E_PROPOSAL', 'The merged facts were not published; nothing else changed.')
         with coordinator_lock(self.config):
             recover_publications(self)
             commit = engine.applied_plan(self.root, engine.MERGE_TRAILER, plan_sha256) or engine.merge_pages(
@@ -671,9 +702,10 @@ class Service:
         result = {key: value for key, value in (current or {}).items() if key != 'prepared'}
         return dict(result, applied=True, commit=commit, plan_sha256=plan_sha256)
 
-    def mark_pages(self, targets=(), *, facts=(), status=None, priority=None, unlink=(), reason='', apply=False,
-                   plan_sha256=None):
-        """Change page status, page priority or fact links by command, in reviewed chunks, without a model.
+    def mark_pages(self, targets=(), *, facts=(), status=None, to=None, priority=None, unlink=(), reason='',
+                   apply=False, plan_sha256=None):
+        """Change page status, page priority or fact links, or move single facts to another page (`to`), by
+        command, in reviewed chunks, without a model.
 
         Without `apply` this reports the plan: every fact and page change, what is skipped and why, the
         chunks and the `plan_sha256`. With `apply` and that hash each chunk becomes an archived evidence note
@@ -685,23 +717,26 @@ class Service:
         texts = [*targets, *facts, *unlink]
         forms = sum(bool(value) for value in (targets, facts, unlink))
         if (forms != 1 or len(texts) > 100 or not all(isinstance(text, str) and text.strip() for text in texts)
-                or (status is None and priority is None and not unlink)
+                or (status is None and priority is None and to is None and not unlink)
                 or (unlink and (status is not None or priority is not None))
-                or (facts and (status is None or priority is not None))
+                or (facts and ((status is None and to is None) or priority is not None))
+                or (to is not None and (not facts or not isinstance(to, str) or not to.strip()))
                 or (status is not None and status not in engine.STATUSES)
                 or (targets and status is not None and status not in ('shipped', 'retired'))
                 or not isinstance(reason, str) or not reason.strip() or type(apply) is not bool):
             raise KelmoError('E_INPUT', 'Mark 1-100 pages (--status shipped|retired and/or --priority), facts '
-                                       '(--fact with --status) or unregistered files (--unlink), with a --reason.')
+                                       '(--fact with --status and/or --to PAGE) or unregistered files (--unlink), '
+                                       'with a --reason.')
         _check_plan_hash(plan_sha256)
         if apply != (plan_sha256 is not None):
             raise KelmoError('E_INPUT', 'Apply a mark with both --apply and --plan-sha256 PLAN_SHA256, the value '
                                        'its preview printed; without them the command only previews.')
         targets, unlink = _wiki_paths(targets) if targets else [], _wiki_paths(unlink) if unlink else []
+        to = None if to is None else _wiki_paths([to])[0]
 
         def plan():
             return marking.mark_plan(self.root, self.config.wiki, targets=targets, facts=list(facts), status=status,
-                                     priority=priority, unlink=unlink, reason=reason,
+                                     to=to, priority=priority, unlink=unlink, reason=reason,
                                      waiting=self._waiting_targets())
 
         if not apply:
@@ -736,19 +771,12 @@ class Service:
             operation = captured(index)
             if operation is not None:
                 chunks[index] = marking.chunk_of(self.source_path(operation).read_text(encoding='utf-8'))['chunk']
-            else:
+            elif chunks[index] is None:
                 # Notes are all captured before any chunk publishes, so the plan still has its reviewed hash.
-                if chunks[index] is None:
-                    chunks = [mine if mine is not None else fresh for mine, fresh in zip(chunks, reviewed())]
-                operation = self.capture(marking.note(reason, plan_sha256, index, len(chunks), chunks[index]),
-                                         f'mark-{plan_sha256[:12]}-{index}.md', role='lead', intent='archive',
-                                         idempotency_key=key)
-            if operation['durable_stage'] != 'archived':
-                operation = self.run(operation['id'])
-            if operation['durable_stage'] != 'archived' or not operation['archive_id']:
-                raise KelmoError('E_ARCHIVE', f'Evidence note {index + 1} could not be archived; nothing more was '
-                                             'published.')
-            operations.append(operation['id'])
+                chunks = [mine if mine is not None else fresh for mine, fresh in zip(chunks, reviewed())]
+            # A note captured by an earlier attempt is only archived here: its key returns it.
+            note = marking.note(reason, plan_sha256, index, len(chunks), chunks[index])
+            operations.append(self._archived_evidence(note, f'mark-{plan_sha256[:12]}-{index}.md', key)['id'])
         published = []
         for index, chunk in enumerate(chunks):
             changes, checks, page_items = marking.proposal(chunk)
@@ -805,7 +833,7 @@ class Service:
 
     def compat_metadata(self, archive_id):
         """Verbatim compatibility metadata recorded by the first capture that owns this record, if any."""
-        for row in self.journal.conn.execute('SELECT id FROM operations WHERE archive_id=? ORDER BY created_at, id',
+        for row in self.journal.conn.execute('SELECT id FROM operations WHERE archive_id=? ORDER BY rowid',
                                              (archive_id,)):
             saved = self.journal.source_metadata(row['id'])
             if saved and saved['metadata'].get('compat'):
@@ -881,6 +909,8 @@ class Service:
                     raise KelmoError('E_IDEMPOTENCY', 'The idempotency key already identifies different source metadata.')
                 if (saved_source['metadata'].get('compat') if saved_source else None) != compat:
                     raise KelmoError('E_IDEMPOTENCY', 'The idempotency key already identifies different source metadata.')
+                if intent == 'create' and value['state'] == 'withdrawn':
+                    raise KelmoError('E_STATE', WITHDRAWN)
                 return value
             if supersedes is not None:
                 self._refuse_hidden_target(supersedes)
@@ -1413,13 +1443,51 @@ class Service:
                     self.journal.conn.execute('DELETE FROM worker_retries WHERE operation_id=?', (operation_id,))
             return self.journal.get(operation_id)
 
+    def cancel_notes(self, operation_ids, *, reason, by='the vault owner'):
+        """Withdraw notes that wait for the wiki editor, or failed there: all of the listed ones or none.
+
+        The note stays archived and searchable; it never reaches the wiki. A note the editor holds now, or whose
+        publication is decided, is refused (E_BUSY), and so is one whose text is not archived yet."""
+        if (not isinstance(operation_ids, (list, tuple)) or not 1 <= len(operation_ids) <= 100
+                or not all(isinstance(item, str) and item for item in operation_ids)
+                or not isinstance(reason, str) or not 1 <= len(' '.join(reason.split())) <= 300):
+            raise KelmoError('E_INPUT', 'Cancel 1-100 operation IDs with a --reason of 1 to 300 characters.')
+        if self.journal.conn.in_transaction:
+            raise KelmoError('E_STATE', 'Journal stage transition requires an idle connection.')
+        self.archive_api.assert_writer()
+        reason = ' '.join(reason.split())
+        cancelled, already = [], []
+        for operation_id in dict.fromkeys(operation_ids):
+            operation = self.journal.get(operation_id)
+            if operation['state'] == 'withdrawn':
+                already.append(operation_id)
+            elif operation['intent'] != 'create' or (operation['terminal'] and operation['state'] != 'failed'):
+                raise KelmoError('E_STATE', f'Operation {operation_id} is no note that waits for the wiki '
+                                            f'({operation["state"]}); nothing was cancelled.')
+            elif not operation['archive_id']:
+                raise _busy(f'Note {operation_id} is not archived yet; nothing was cancelled. Cancel it once it is, '
+                            'so its text is kept.')
+            elif self.editor.publication_decided(operation_id):
+                raise _busy(f'Note {operation_id} already has a decided publication that the next pass completes; '
+                            'nothing was cancelled.')
+            else:
+                cancelled.append(operation_id)
+        try:
+            self.journal.withdraw(cancelled, by=by, reason=reason,
+                                  outcome=('archive-only', f'cancelled by {by}: {reason}'))
+        except KelmoError as error:
+            if error.code != 'E_CLAIM':
+                raise
+            raise _busy(f'A listed note is being edited now; nothing was cancelled. {error}') from error
+        return {'cancelled': cancelled, 'already_cancelled': already}
+
     def queued(self):
         return [row['id'] for row in self.journal.conn.execute(
-            "SELECT id FROM operations WHERE state IN ('queued','archived') AND terminal=0 ORDER BY created_at")]
+            "SELECT id FROM operations WHERE state IN ('queued','archived') AND terminal=0 ORDER BY rowid")]
 
     def queue(self):
         operations = [self.journal.get(row['id']) for row in self.journal.conn.execute(
-            "SELECT id FROM operations WHERE terminal=0 OR state='failed' ORDER BY created_at")]
+            "SELECT id FROM operations WHERE terminal=0 OR state='failed' ORDER BY rowid")]
         if self.journal.conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='resolutions'").fetchone():
             resolutions = {row['operation_id']: row for row in self.journal.conn.execute(
@@ -1447,7 +1515,7 @@ class Service:
         notes that origin captured, and the limit counts those."""
         rows = self.journal.conn.execute(
             'SELECT id,filename,error_code,created_at FROM operations WHERE state=? '
-            'ORDER BY created_at DESC,id DESC', ('failed',)).fetchall()
+            'ORDER BY rowid DESC', ('failed',)).fetchall()
         if origin is not None:
             rows = [row for row in rows if self.journal.origin_record(row['id']) == origin.to_dict()]
         rows = rows[:limit]
@@ -1534,7 +1602,7 @@ class Service:
         # too: a retry would queue it again. Every note of the record is withdrawn together or none is.
         waiting = [row['id'] for row in self.journal.conn.execute(
             "SELECT id FROM operations WHERE archive_id=? AND intent='create' AND (terminal=0 OR state='failed') "
-            'ORDER BY created_at', (memory_id,))]
+            'ORDER BY rowid', (memory_id,))]
         for operation_id in waiting:
             if self.editor.publication_decided(operation_id):
                 raise _busy(f'Note {operation_id} already has a decided publication that the next pass completes; '
@@ -1553,7 +1621,7 @@ class Service:
         if stamp is None:
             raise KelmoError('E_RECEIPT', 'Archive hide has no durable visibility marker.')
         operations = [row['id'] for row in self.journal.conn.execute(
-            'SELECT id FROM operations WHERE archive_id=? ORDER BY created_at', (memory_id,))]
+            'SELECT id FROM operations WHERE archive_id=? ORDER BY rowid', (memory_id,))]
         for operation_id in operations:
             self.journal.event_once(operation_id, 'forgotten', check_writer=self.archive_api.assert_writer,
                                     record_id=memory_id, forgotten_at=stamp)

@@ -315,9 +315,11 @@ class Journal:
             if terminal:
                 self.conn.execute('DELETE FROM claims WHERE operation_id=?', (operation_id,))
 
-    def withdraw(self, operation_ids):
-        """Stage every listed operation `withdrawn` (terminal) in one transaction, or none of them: any claim on
-        one of them refuses the whole call with E_CLAIM."""
+    def withdraw(self, operation_ids, *, by=None, reason=None, outcome=None):
+        """Stage every listed operation `withdrawn` (terminal) in one transaction, or none of them: a claim on one
+        of them refuses the whole call with E_CLAIM, unless the process that held it is gone. Its open editor requests are refused with it, since no
+        later attempt returns to them."""
+        outcome = self._settled_outcome(outcome)
         if self.conn.in_transaction:
             raise KelmoError('E_STATE', 'Journal stage transition requires an idle connection.')
         with self.conn:
@@ -325,12 +327,16 @@ class Journal:
             if self.writer_check is not None:
                 self.writer_check()
             for operation_id in operation_ids:
-                if self.conn.execute('SELECT 1 FROM claims WHERE operation_id=?', (operation_id,)).fetchone():
+                claim = self.conn.execute('SELECT * FROM claims WHERE operation_id=?', (operation_id,)).fetchone()
+                if claim is not None and not owner_gone(claim):
                     raise KelmoError('E_CLAIM', f'Operation {operation_id} is claimed by an attempt.')
             for operation_id in operation_ids:
+                self.conn.execute('DELETE FROM claims WHERE operation_id=?', (operation_id,))
                 self.conn.execute("UPDATE operations SET state='withdrawn', terminal=1, error_code=NULL WHERE id=?",
                                   (operation_id,))
-                self.event(operation_id, 'withdrawn')
+                self._refuse_open(operation_id, 'E_DISMISSED', 'The note was withdrawn.')
+                self.event(operation_id, 'withdrawn', by=by, reason=reason)
+                self._write_outcome(operation_id, outcome)
 
     def event(self, operation_id, stage, **details):
         details = {key: value for key, value in details.items() if value is not None}
@@ -580,6 +586,11 @@ class Journal:
                                     (operation_id,)).fetchone()
             if row is None or row['state'] != 'open':
                 raise KelmoError('E_STATE', 'Only an open action request can be prepared.')
+            for source in (intent.get('sources') or {}).values():
+                carried = self.conn.execute('SELECT state FROM action_requests WHERE operation_id=?',
+                                            (source['request'],)).fetchone()
+                if carried is not None and carried['state'] != 'open':
+                    raise KelmoError('E_STATE', 'A note of this batch was settled or withdrawn meanwhile.')
             self.conn.execute('INSERT INTO action_intents VALUES (?,?,?)',
                               (operation_id, json.dumps(intent, sort_keys=True), now()))
             self.conn.execute("UPDATE action_requests SET state='prepared' WHERE operation_id=?", (operation_id,))
@@ -671,6 +682,12 @@ class Journal:
             self._source_effects(self._request_row(operation_id), outcome, result)
             return True
 
+    def _refuse_open(self, source_operation_id, code, message):
+        """Refuses a source's open editor requests inside the caller's transaction."""
+        self.conn.execute('''UPDATE action_requests SET state='refused', error_code=?, error_message=?
+                             WHERE kind='semantic' AND source_operation_id=? AND state='open' ''',
+                          (code, message, source_operation_id))
+
     def refuse_open_semantic(self, source_operation_id, code, message):
         """Refuse every open editor request of a source with the refusal its note is parked for.
 
@@ -682,9 +699,7 @@ class Journal:
             raise KelmoError('E_STATE', 'Journal action refusal requires an idle connection.')
         with self.conn:
             self.conn.execute('BEGIN IMMEDIATE')
-            self.conn.execute('''UPDATE action_requests SET state='refused', error_code=?, error_message=?
-                                 WHERE kind='semantic' AND source_operation_id=? AND state='open' ''',
-                              (code, message, source_operation_id))
+            self._refuse_open(source_operation_id, code, message)
 
     def dismiss_semantic(self, source_operation_id, *, by, reason, outcome):
         """Refuse every open editor request of a source, record the dismissal and its outcome at once."""
@@ -693,9 +708,7 @@ class Journal:
             raise KelmoError('E_STATE', 'Journal dismissal requires an idle connection.')
         with self.conn:
             self.conn.execute('BEGIN IMMEDIATE')
-            self.conn.execute('''UPDATE action_requests SET state='refused', error_code='E_DISMISSED',
-                                 error_message=? WHERE kind='semantic' AND source_operation_id=? AND state='open' ''',
-                              ('Dismissed: ' + reason, source_operation_id))
+            self._refuse_open(source_operation_id, 'E_DISMISSED', 'Dismissed: ' + reason)
             self.event(source_operation_id, 'editor_dismissed', by=by, reason=reason)
             self._write_outcome(source_operation_id, outcome)
 

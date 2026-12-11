@@ -94,6 +94,16 @@ def test_old_shaped_versions_history_chunks_and_filters(shared):
     assert [item['id'] for item in listed['items']] == [other['id']] and listed['total'] == 1
     assert compat(service, 'memory_list', {'since': '2026-01-01', 'until': '2026-01-03'})['total'] == 1
 
+    text = 'First line.\n\n' + 'A long record. ' * 40
+    long = compat(service, 'memory_store', {'content': text, 'kind': 'event', 'domain': 'dev', 'project': 'long'})
+    [item] = compat(service, 'memory_list', {'project': 'long'})['items']
+    assert 'content' not in item and item['id'] == long['id'] and item['content_chars'] == len(text)
+    assert item['preview'].startswith('First line. A long record. ') and 190 < len(item['preview']) <= 201
+    [whole] = compat(service, 'memory_list', {'project': 'long', 'full': True})['items']
+    assert whole['content'] == text and 'preview' not in whole
+    with pytest.raises(KelmoError):
+        compat(service, 'memory_list', {'full': 'yes'})
+
     # Existing stored chunk windows are readable; chunk generation itself is a separate task.
     connection = sqlite3.connect(Config.load(shared.world.root).archive)
     try:

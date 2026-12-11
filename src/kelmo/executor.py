@@ -19,7 +19,7 @@ from contextlib import contextmanager
 from typing import Protocol, runtime_checkable
 
 from .contracts import ContextBundle
-from .daemon import defer_termination, execute, validate_argv, validate_timeout
+from .daemon import BATCH_TIMEOUT_CEILING, defer_termination, execute, validate_argv, validate_timeout
 from .errors import KelmoError
 from . import quota
 
@@ -29,6 +29,8 @@ OUTCOME_KINDS = ('proposal', 'expand', 'reconcile', 'open_work', 'open_works', '
 REQUESTS = (('expand', 'expand', 'pages'), ('open_work', 'open_work', 'work'),
             ('open_works', 'open_works', 'works'), ('reconcile', 'reconcile', 'facts'))
 RESULT_LIMIT = 1048576
+# What the provider ends before the worker that waits for it, so its own failure is the one reported.
+DEADLINE_MARGIN_SECONDS = 20
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 # What one opened work page may name: the single-source request names its slug, title and the optional
 # summary and priority; a batch's page names the operation id of the note it is opened for as well.
@@ -409,9 +411,11 @@ def provider_execute(*args, **kwargs):
 
 
 def resolve(provider, model, payload, *, executable=None, timeout=120, command=None, effort=None,
-            conversation=None):
+            conversation=None, deadline=None):
     """One model answer for `payload`. The built-in providers always start a fresh conversation with the full
-    payload; a custom provider also receives `conversation` (when the job has one) and may continue it."""
+    payload; a custom provider also receives `conversation` (when the job has one) and may continue it.
+    `deadline` is how long the worker waits for a batch when that is longer than usual: the provider then gets
+    that time less DEADLINE_MARGIN_SECONDS, and a custom one is told it (`deadline_seconds`)."""
     if provider not in ('claude', 'codex', 'custom'):
         raise KelmoError('E_EXECUTOR', 'Select a supported provider.')
     if provider != 'custom' and (not isinstance(model, str) or not model):
@@ -429,6 +433,8 @@ def resolve(provider, model, payload, *, executable=None, timeout=120, command=N
     if model is not None and (not isinstance(model, str) or not model.strip()):
         raise KelmoError('E_EXECUTOR', 'Model must be a nonempty name when supplied.')
     validate_timeout(timeout)
+    if deadline is not None:
+        timeout = max(1, validate_timeout(deadline, ceiling=BATCH_TIMEOUT_CEILING) - DEADLINE_MARGIN_SECONDS)
     task=payload.get('task') if isinstance(payload,dict) else None
     instructions, schema = prepared(task, payload)
     if provider == 'custom':
@@ -437,6 +443,8 @@ def resolve(provider, model, payload, *, executable=None, timeout=120, command=N
                    'input': payload, 'output_schema': schema, 'model': model, 'effort': effort}
         if conversation is not None:
             request['conversation'] = conversation
+        if deadline is not None:
+            request['deadline_seconds'] = timeout
         reply = provider_execute(command, request, timeout=timeout)
         return decode_custom_outcome(reply)
     request = {'instructions': instructions, 'input': payload}

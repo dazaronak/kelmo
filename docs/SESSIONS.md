@@ -137,8 +137,24 @@ tool_stub_chars, tool_result_chars, tool_error_chars, optional
 executor_config (`max_snapshot_bytes` is still read from older files and no longer
 limits anything),
 and provider root lists. Journal upgrades add versioned tables after a consistent
-backup and reject unknown versions. No historical transcript import, automatic
-deletion or retention cleanup runs during installation, upgrades or removal.
+backup and reject unknown versions. Installation, upgrades and removal import no
+historical transcripts and delete no captured session.
+
+## Disk use
+
+The daemon tidies the session stores ten minutes after it starts and then once a
+day. No captured byte is lost:
+
+- A snapshot that has been on disk for an hour is compressed to `<hash>.jsonl.gz`.
+  It is read back before the original file goes, and every reader and
+  `kelmo backup` take either form.
+- On a server, the spool of a client's transcript goes after seven days without a
+  new piece, once the stored snapshot is checked to hold the same bytes. When the
+  session goes on later, the server writes the spool again from that snapshot.
+
+A file that cannot be checked stays where it is, and the daemon's log names it.
+There is no setting for this. Kelmo before 0.3.6 does not read compressed
+snapshots, so decompress them (`gunzip`) before you go back to an older version.
 
 ## Review before clearing
 

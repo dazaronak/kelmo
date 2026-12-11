@@ -72,6 +72,19 @@ def archive_id(world, operation_id):
     return world.service.journal.get(operation_id)['archive_id']
 
 
+def test_a_note_cancelled_before_the_pass_is_no_evidence(world, dream):
+    from test_dreaming_apply import nightly
+    dream.drain()
+    nightly(world)
+    note = world.service.create('Exports run at 23:50.', project='app')
+    world.service.run(note['id'])
+    kept = waiting(world, 'Exports are audited.', 'audited')
+    world.service.run(kept)
+    world.service.cancel_notes([note['id']], reason='Wrong.')
+    _result, read = dream()
+    assert read == [archive_id(world, kept)]
+
+
 def test_a_resting_capture_does_not_hold_back_newer_evidence(world, dream):
     dream.drain()
     resting(world, 'A capture nobody submits for archival.', 'resting-one')

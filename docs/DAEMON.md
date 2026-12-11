@@ -8,7 +8,8 @@ one edge core. The user service runs it as `kelmo daemon run`; see
 [setup](SETUP.md) for the service and `kelmo daemon status|start|stop|uninstall`.
 
 Background work runs as jobs on the state core: one queue pass (`worker`), Dreaming (`dream`), vector
-backfill, re-embedding and the graph rebuild. At most one job of a kind runs at
+backfill, re-embedding, the graph rebuild and the daily pass over the session
+stores (`sessions`, see [Sessions](SESSIONS.md#disk-use)). At most one job of a kind runs at
 a time, and a job step yields to interactive writes. A job holds the journal's
 writer only while it changes the journal. Model calls, waits for another lock and
 a note's publication (rendering pages, checking the registry, the Git commit) run
@@ -45,7 +46,8 @@ because the core died under it, waits 15 minutes from its start, or two hours if
 none of its notes was published by then. Paused or deferred Dreaming waits until it can
 run; a daily run that met a usage limit whose reset time had already passed waits the same 15
 minutes. A server fence holds all scheduled jobs until it is lifted: no job starts,
-and a running backfill stops before its next batch. The daemon also refuses a job
+a running backfill stops before its next batch, and the pass over the session
+stores before its next file. The daemon also refuses a job
 submitted by hand and any command that changes the vault (`worker run`,
 `queue retry`) with `E_FENCED`. It still answers `status`, `search` and other
 reads. A Dreaming run that started before the fence finishes, so wait until
@@ -58,7 +60,8 @@ across restarts, with its end time), and `schedule` with the reason a job is hel
 (`paused`, `deferred`, `stopped`, `no_progress`, `min_interval` or `fenced`).
 
 The trusted executor configuration is JSON with argv (an absolute executable followed by
-arguments), timeout_seconds (default 120), max_attempts (default 3) and poll_seconds
+arguments), timeout_seconds (default 120), batch_note_seconds (default 0, see
+[Executors](EXECUTORS.md#worker-configuration)), max_attempts (default 3) and poll_seconds
 (default 2). The executable reads one resolution payload as JSON on stdin and
 returns one proposal JSON object on stdout. Use a provider-specific wrapper for
 CLIs that have their own output envelope. The queued note cannot select commands.

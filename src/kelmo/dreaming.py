@@ -132,15 +132,16 @@ class Dreaming:
     # Scope
 
     def _durable(self, where='', params=()):
-        """Every operation that became evidence and was not purged, with `first`: the journal sequence of its
-        first `archived` or `applied` event. Purge keeps the events, so a purged operation is left out by its
-        `purged` event."""
+        """Every operation that became evidence and was neither purged nor withdrawn, with `first`: the journal
+        sequence of its first `archived` or `applied` event. Purge keeps the events, so a purged operation is left
+        out by its `purged` event."""
         return self.journal.conn.execute(
             'SELECT o.id, o.created_at, o.filename, o.archive_id, d.first, EXISTS (SELECT 1 FROM events e WHERE '
             "e.operation_id = o.id AND e.stage IN ('failed', 'withdrawn') AND e.sequence < d.first) AS retried "
             'FROM operations o JOIN (SELECT operation_id, MIN(sequence) AS first FROM events '
             "WHERE stage IN ('archived', 'applied') GROUP BY operation_id) d ON d.operation_id = o.id "
-            "WHERE NOT EXISTS (SELECT 1 FROM events p WHERE p.operation_id = o.id AND p.stage = 'purged')"
+            "WHERE NOT EXISTS (SELECT 1 FROM events p WHERE p.operation_id = o.id AND p.stage = 'purged') "
+            "AND o.state != 'withdrawn'"
             + where + ' ORDER BY d.first', params).fetchall()
 
     def _cursor(self):

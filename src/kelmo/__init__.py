@@ -1,3 +1,3 @@
 """Shared memory service and its public CLI."""
 
-__version__ = "0.3.5"
+__version__ = "0.3.6"

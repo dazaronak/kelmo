@@ -214,6 +214,22 @@ def test_resolve_propagates_timeout_to_provider_execute(monkeypatch, provider):
     assert calls == [170]
 
 
+def test_a_batch_deadline_reaches_the_provider_and_never_the_model(monkeypatch, capsys):
+    import io
+    from kelmo import executor
+    from kelmo.cli import main
+    sent = []
+    monkeypatch.setattr(executor, 'provider_execute', lambda argv, request, *, timeout, **_options: sent.append(
+        (timeout, request)) or {'kind': 'failure', 'error_code': 'E_UNRESOLVED', 'reason': 'x'})
+    command = ['executor', '--provider', 'custom', '--command-json', '["/bin/true"]', '--timeout', '560', '--json']
+    for payload in ({'task': 'probe'}, {'task': 'probe', 'deadline_seconds': 810}):
+        monkeypatch.setattr('sys.stdin', io.StringIO(json.dumps(payload)))
+        main(command)
+        capsys.readouterr()
+    assert [(timeout, request.get('deadline_seconds'), request['input']) for timeout, request in sent] == [
+        (560, None, {'task': 'probe'}), (790, 790, {'task': 'probe'})]
+
+
 def test_nested_provider_group_is_cleaned_before_outer_timeout(tmp_path):
     from kelmo.errors import KelmoError
     from kelmo.executor import resolve

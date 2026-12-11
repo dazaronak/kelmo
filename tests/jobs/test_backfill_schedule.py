@@ -1,8 +1,9 @@
-"""Bounded backfill steps and their scheduler cadence."""
+"""Bounded backfill steps, and the scheduler cadence of the backfill and of the session stores' pass."""
 from types import SimpleNamespace
 
 from kelmo.core.jobs import (BACKFILL_FIRST_SECONDS, BACKFILL_LIMIT, BACKFILL_REST_FACTOR,
-                             BACKFILL_REST_MAX_SECONDS, BACKFILL_SECONDS, Jobs)
+                             BACKFILL_REST_MAX_SECONDS, BACKFILL_SECONDS, SESSIONS_FIRST_SECONDS,
+                             SESSIONS_SECONDS, Jobs)
 
 
 def make_jobs(tmp_path, clock, embedding):
@@ -31,6 +32,21 @@ def test_schedule_waits_for_first_run_and_does_not_overlap(tmp_path, monkeypatch
     clock[0] += 1
     jobs._tick()
     assert len(started) == 2
+
+
+def test_session_stores_are_tidied_soon_after_a_start_and_then_daily(tmp_path, monkeypatch):
+    monkeypatch.setattr('kelmo.core.jobs.SESSIONS_FIRST_SECONDS', SESSIONS_FIRST_SECONDS)
+    clock, started = [1000], []
+    jobs = make_jobs(tmp_path, clock, None)
+    monkeypatch.setattr(jobs, '_dream_due', lambda: None)
+    answers = iter([False, True, True])
+    monkeypatch.setattr(jobs, '_background', lambda kind, options: started.append((clock[0], kind)) or next(answers))
+    due = 1000 + SESSIONS_FIRST_SECONDS
+    for moment in (due - 1, due, due + 5, due + 10, due + 5 + SESSIONS_SECONDS - 1, due + 5 + SESSIONS_SECONDS):
+        clock[0] = moment
+        jobs._tick()
+    assert started == [(due, 'sessions'), (due + 5, 'sessions'), (due + 5 + SESSIONS_SECONDS, 'sessions')], (
+        'a run that could not start is tried at the next tick')
 
 
 def test_schedule_skips_vaults_without_embedding(tmp_path, monkeypatch):
@@ -103,3 +119,21 @@ def test_backfill_stops_when_rest_is_interrupted(tmp_path, monkeypatch):
     assert jobs._backfill({})['written'] == 1
     assert waits == [min(BACKFILL_REST_MAX_SECONDS, 2 * BACKFILL_REST_FACTOR)]
     assert calls == [{'batch': 16, 'limit': BACKFILL_LIMIT, 'after': None}]
+
+
+def test_a_fence_or_a_stop_ends_the_session_stores_pass_at_the_next_file(tmp_path, monkeypatch):
+    jobs = make_jobs(tmp_path, [1000], None)
+    fenced, asked = [False], []
+    monkeypatch.setattr(jobs, '_fenced', lambda: fenced[0])
+
+    def tidy(config, *, should_stop, **_options):
+        asked.append(should_stop())
+        fenced[0] = True
+        asked.append(should_stop())
+        fenced[0] = False
+        jobs._stop.set()
+        asked.append(should_stop())
+        return {'compressed': 0, 'spools_removed': 0, 'bytes_freed': 0, 'failed': 0}
+    monkeypatch.setattr('kelmo.session_storage.tidy', tidy)
+    jobs._sessions({})
+    assert asked == [False, True, True]

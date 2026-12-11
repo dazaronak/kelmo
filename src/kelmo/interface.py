@@ -477,6 +477,10 @@ def build_parser(version):
     remove.add_argument('--accept-text-loss', action='store_true',
                         help='Accept the loss of hand-written text: an unregistered file, or the own text of '
                              'a registered page')
+    remove.add_argument('--archive-text', action='store_true',
+                        help='Keep that text: archive it first, one searchable note per page, so nothing is lost')
+    remove.add_argument('--as-client', dest='as_client', metavar='CLIENT',
+                        help='On the server host, with --archive-text: apply as this enrolled requester client')
     remove.add_argument('--apply', action='store_true',
                         help='Publish the reviewed plan; needs --plan-sha256. Without it only the plan is shown')
     remove.add_argument('--plan-sha256', dest='plan_sha256', metavar='PLAN_SHA256',
@@ -500,10 +504,11 @@ def build_parser(version):
     merge.add_argument('--as-client', dest='as_client', metavar='CLIENT',
                        help='On the server host: apply as this enrolled requester client (the merge note needs an '
                             'origin)')
-    mark = command('mark', 'Change page status, page priority or fact links by command; the editor runs no model.')
+    mark = command('mark', 'Change page status, page priority, a fact\'s page or its links by command, without a model.')
     mark.add_argument('targets', nargs='*', metavar='PAGE', help='Work pages, e.g. projects/demo/old-task.md')
     mark.add_argument('--fact', action='append', dest='facts', default=[], metavar='KEY',
-                      help='Change only this fact; repeat for several (needs --status)')
+                      help='Change only this fact; repeat for several (needs --status or --to)')
+    mark.add_argument('--to', metavar='PAGE', help='With --fact: move the facts to this registered page')
     mark.add_argument('--status', choices=('shipped', 'retired', 'active', 'backlog', 'in-progress'),
                       help='Pages: every open fact gets shipped or retired. Facts: the new status')
     mark.add_argument('--priority', choices=('H1', 'H2', 'H3', 'none'), help='Set or clear the pages\' priority')
@@ -558,13 +563,18 @@ def build_parser(version):
     run.add_argument('operation_id', nargs='?')
     run.add_argument('--limit', type=int, default=20)
     server_profile(run)
-    queue = command('queue', 'Inspect or retry durable operations.')
+    queue = command('queue', 'Inspect, retry or cancel durable operations.')
     queue_actions = queue.add_subparsers(dest='action', required=True)
     common(queue_actions.add_parser('list'))
     retry = queue_actions.add_parser('retry')
     common(retry)
     retry.add_argument('operation_id')
     server_profile(retry)
+    cancel = queue_actions.add_parser('cancel', help='Withdraw notes that wait for the wiki editor; their text '
+                                                     'stays archived and searchable')
+    common(cancel)
+    cancel.add_argument('operation_ids', nargs='+', metavar='operation_id')
+    cancel.add_argument('--reason', required=True, help='Why the notes are not published (kept in their trace)')
     config = command('config', 'Inspect the shared vault configuration.')
     config_actions = config.add_subparsers(dest='action', required=True)
     for action in ('show', 'validate'):

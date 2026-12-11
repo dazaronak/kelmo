@@ -330,7 +330,7 @@ def run_dream(service, action, *, contexts=None, clock=time.time, on_start=None,
     if on_start is not None:
         on_start()
     config = validate_config(read_spec(settings["executor_config"]))
-    executor = CommandExecutor(config["argv"], config["timeout_seconds"], should_stop)
+    executor = CommandExecutor(config["argv"], config["timeout_seconds"], should_stop, config["batch_note_seconds"])
     # Waiting notes go first, so the findings pass reads the pages they changed; `apply` alone
     # is the owner's "run the editor now".
     from .creation import apply_pending

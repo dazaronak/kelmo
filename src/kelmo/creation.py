@@ -11,17 +11,21 @@ import sys
 import time
 
 from . import outcomes, quota, stopping
-from .daemon import execute, validate_config
+from .daemon import BATCH_TIMEOUT_CEILING, execute, validate_config
 from .errors import VAULT_REFUSALS, HeadRefusal, KelmoError, Stopping, VaultFailure, sqlite_busy
 from .executor import ModelOutcome, normalize_answer
 from .wiki import engine, pages
 
 
 class CommandExecutor:
-    """An installed executor adapter selected by the vault owner."""
+    """An installed executor adapter selected by the vault owner.
 
-    def __init__(self, argv, timeout=120, should_stop=None):
-        self.argv, self.timeout, self.should_stop = argv, timeout, should_stop
+    A batch takes the model longer than one note, so each note after the first adds `note_seconds` to the time
+    the command gets, up to BATCH_TIMEOUT_CEILING. The command is told that time (`deadline_seconds`), or a
+    limit of its own would end the call first."""
+
+    def __init__(self, argv, timeout=120, should_stop=None, note_seconds=0):
+        self.argv, self.timeout, self.should_stop, self.note_seconds = argv, timeout, should_stop, note_seconds
 
     def execute(self, job):
         if self.should_stop is not None and self.should_stop():
@@ -31,7 +35,11 @@ class CommandExecutor:
             if job.conversation is not None:
                 # `kelmo executor` takes it back out of the payload before the model sees anything.
                 payload['conversation'] = job.conversation
-            answer = quota.checked(execute(self.argv, payload, timeout=self.timeout))
+            timeout, notes = self.timeout, len(job.payload.get('sources') or ())
+            if self.note_seconds and notes > 1:
+                timeout = min(timeout + self.note_seconds * (notes - 1), BATCH_TIMEOUT_CEILING)
+                payload['deadline_seconds'] = timeout
+            answer = quota.checked(execute(self.argv, payload, timeout=timeout))
             return normalize_answer(answer)
         except quota.QuotaWait as wait:
             return ModelOutcome('deferred', reset_at=wait.reset_at)
@@ -229,7 +237,8 @@ def configured_executor(service):
         config = validate_config(json.loads(path.read_text(encoding='utf-8')))
     except (OSError, ValueError, UnicodeError) as error:
         raise KelmoError('E_CONFIG', 'The configured executor file is not readable JSON.') from error
-    return CommandExecutor(config['argv'], config['timeout_seconds']) if config['argv'] else None
+    return CommandExecutor(config['argv'], config['timeout_seconds'],
+                           note_seconds=config['batch_note_seconds']) if config['argv'] else None
 
 
 WORK_SLUG = re.compile(r'[a-z0-9][a-z0-9-]{2,80}')
@@ -917,6 +926,17 @@ def publish_batch(service, batch, executor):
             service.journal.release(operation_id, token)
 
 
+def _smaller_batch(outcome):
+    """The size to ask a batch's oldest notes at again when the model gave no answer to the whole batch, or None.
+
+    Most often the executor's time ran out, and fewer notes take less of it. The batch loses its two newest notes
+    each time, down to one note at a time; a batch that published, refused or deferred anything got an answer."""
+    unanswered = [item for item in outcome.values() if item.get('alone') and item.get('code') == 'E_EXECUTOR']
+    if not unanswered or any(item['state'] != 'waiting' for item in outcome.values()):
+        return None
+    return max(1, len(unanswered) - 2)
+
+
 def _report_unsettled(report, batch, outcome):
     """Name, in the pass report and the worker log, the notes a batch consulted and did not settle, with why.
 
@@ -944,7 +964,8 @@ def _report_unsettled(report, batch, outcome):
 
 
 def pending_operations(service, project=None, *, include_unarchived=False, registry=None):
-    """Creation sources awaiting publication, oldest first: (operation, request) pairs.
+    """Creation sources awaiting publication, oldest first: (operation, request) pairs. Oldest is the order the
+    journal recorded them in (`rowid`), never their stamps, which a clock step moves.
 
     Editor batches select archived or parked sources. Context delivery also includes durable
     captures still waiting for archival, without making those captures eligible for editing.
@@ -953,7 +974,7 @@ def pending_operations(service, project=None, *, include_unarchived=False, regis
     placeholders = ','.join('?' for _ in states)
     rows = service.journal.conn.execute(
         "SELECT id FROM operations WHERE intent='create' AND terminal=0 AND state IN ("
-        + placeholders + ') ORDER BY created_at', states).fetchall()
+        + placeholders + ') ORDER BY rowid', states).fetchall()
     result = []
     if registry is None and rows:
         registry = engine.load_registry_view(service.root)
@@ -981,8 +1002,8 @@ PUBLISH_RETRY_SECONDS = 30
 ORPHAN_SECONDS = 86400
 
 
-def notes_in_intake(service, before):
-    """Create notes captured before `before` that the worker is still bringing to the editor's queue:
+def notes_in_intake(service, operation_id):
+    """Create notes captured before the note `operation_id` that the worker is still bringing to the editor's queue:
     queued (waiting or being archived), or failed on a cause it retries by itself, and not settled.
     A note waiting on a person (needs_review, needs_resolution) holds nothing back. Each row carries
     `moved_at`, the time of its last recorded event."""
@@ -992,8 +1013,8 @@ def notes_in_intake(service, before):
     rows = connection.execute(
         "SELECT o.id, o.state, o.error_code, o.created_at, "
         "(SELECT MAX(e.created_at) FROM events e WHERE e.operation_id=o.id) AS moved_at "
-        "FROM operations o WHERE o.intent='create' AND o.created_at < ? "
-        "AND (o.state='queued' OR o.state='failed') ORDER BY o.created_at", (before,)).fetchall()
+        "FROM operations o WHERE o.intent='create' AND o.rowid < (SELECT rowid FROM operations WHERE id=?) "
+        "AND (o.state='queued' OR o.state='failed') ORDER BY o.rowid", (operation_id,)).fetchall()
     return [dict(row) for row in rows
             if (row['state'] == 'queued' or row['error_code'] in TRANSIENT_FAILURES)
             and outcomes.get(connection, row['id']) is None]
@@ -1076,7 +1097,7 @@ def waiting_by_project(connection, registry=None):
     rows = connection.execute(
         "SELECT o.id, o.state, s.metadata FROM operations o "
         "JOIN operation_sources s ON s.operation_id = o.id "
-        "WHERE o.intent='create' AND o.terminal=0 AND o.state='archived' ORDER BY o.created_at").fetchall()
+        "WHERE o.intent='create' AND o.terminal=0 AND o.state='archived' ORDER BY o.rowid").fetchall()
     pairs = []
     for row in rows:
         request = (json.loads(row['metadata']) or {}).get('editor_request')
@@ -1121,7 +1142,8 @@ def apply_pending(service, executor, *, limit=100, sleep=time.sleep, clock=time.
     named `E_INTERNAL` and the pass goes on (see below). When that fault ends a batch, it names no note of
     it: each one runs the single-source path in the same pass, as after a batch that settles none of them.
     A source a batch answer left unaccounted for (see `publish_batch` and `Editor._settle_batch`) is kept
-    in this pass's own `alone` set for the rest of it: `batch_members` never takes it into a batch again,
+    in this pass's own `alone` set for the rest of it (a batch the executor did not answer at all is first asked
+    again with two notes fewer, see `_smaller_batch`): `batch_members` never takes it into a batch again,
     and the same pass runs it through the single-source path with a real model call, so a note never
     spends a second batch conversation in the pass that already sent it alone. The result counts what
     happened, by operation id, and names in `waiting` what it left: {project: notes of this pass's own
@@ -1202,6 +1224,9 @@ def apply_pending(service, executor, *, limit=100, sleep=time.sleep, clock=time.
     # a batch again and no later batch of the pass spends a second conversation on a note that is about
     # to be published alone.
     alone = set()
+    # The batch size this pass came down to, for each project whose batch the model did not answer, and the
+    # notes of those batches: with --ready they keep their turn in this pass, like a note sent alone.
+    sizes, unanswered = {}, set()
     # The notes this pass began with, by project: `waiting` is read over them, so a note captured during
     # the pass belongs to the next one and is not counted as left behind. With --ready, the projects that
     # reached the number in that same first read (readiness is counted once, not re-counted per round).
@@ -1253,10 +1278,10 @@ def apply_pending(service, executor, *, limit=100, sleep=time.sleep, clock=time.
                     # has dropped to: the pass took it into that batch, so it owes it the single-source turn.
                     # It keeps that turn only while no older note of its project waits ahead of it: the pass
                     # takes no more batches of that project, and the note alone would pass the older one.
-                    kept, left = [], set()
+                    kept, left, owed = [], set(), alone | unanswered
                     for operation, request in waiting:
                         project = request.get('project')
-                        if project in active or (operation['id'] in alone and project not in left):
+                        if project in active or (operation['id'] in owed and project not in left):
                             kept.append((operation, request))
                         else:
                             left.add(project)
@@ -1270,7 +1295,7 @@ def apply_pending(service, executor, *, limit=100, sleep=time.sleep, clock=time.
                 while True:
                     # A note captured after the pass began is newer than every note of the pass, whatever its
                     # stamp says after a clock step: it is never ahead of one.
-                    ahead = [row for row in notes_in_intake(service, operation['created_at'])
+                    ahead = [row for row in notes_in_intake(service, operation['id'])
                              if row['id'] not in report['stalled'] and row['id'] in own]
                     if not ahead:
                         break
@@ -1293,8 +1318,8 @@ def apply_pending(service, executor, *, limit=100, sleep=time.sleep, clock=time.
                 require_same_instructions(executor or configured_executor(service), service.config)
                 # A head whose publication is decided takes the single-source turn, which settles it from that
                 # publication before anything else of the turn can refuse it (`publish`).
-                batch = (batch_members(service, waiting, min(service.config.batch_max_sources, limit - len(seen)),
-                                       alone=alone)
+                ceiling = sizes.get(request['project'], service.config.batch_max_sources)
+                batch = (batch_members(service, waiting, min(ceiling, limit - len(seen)), alone=alone)
                          if service.config.batch_apply and not service.editor.publication_decided(operation['id'])
                          else [])
                 if len(batch) > 1:
@@ -1303,6 +1328,11 @@ def apply_pending(service, executor, *, limit=100, sleep=time.sleep, clock=time.
                     outcome = publish_batch(service, batch, executor)
                     moved, sent_alone = False, False
                     _report_unsettled(report, batch, outcome)
+                    smaller = _smaller_batch(outcome)
+                    if smaller is not None:
+                        sizes[request['project']] = smaller
+                        unanswered.update(outcome)
+                        continue
                     for operation_id, item in outcome.items():
                         if item['state'] == 'waiting':
                             if item.get('alone'):

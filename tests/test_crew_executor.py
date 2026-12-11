@@ -49,6 +49,14 @@ def test_usage_selects_allowed_route_and_completed_result_is_reused(tmp_path, mo
     assert uncertain.value.code == 'E_LAUNCH_UNCERTAIN' and len(starts) == 2
 
 
+def test_the_call_s_own_deadline_replaces_the_configured_time(tmp_path, monkeypatch):
+    from kelmo.errors import KelmoError
+    monkeypatch.setattr(crew_executor, 'call', lambda *_args, **_kwargs: pytest.fail('checked before any launch'))
+    config = {'crew_executable': sys.executable, 'state_dir': str(tmp_path), 'timeout_seconds': 600}
+    with pytest.raises(KelmoError, match='between 0 and 840'):
+        crew_executor.run({'protocol': 'kelmo-executor/1', 'deadline_seconds': 900}, config)
+
+
 def test_exhausted_allowed_account_defers_without_using_an_unlisted_account():
     from kelmo.quota import QuotaWait
     reset = time.time() + 120

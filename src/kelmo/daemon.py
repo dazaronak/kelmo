@@ -64,15 +64,24 @@ def validate_argv(argv, code='E_EXECUTOR', *, optional=False):
     return argv
 
 
-def validate_timeout(timeout, code='E_EXECUTOR'):
-    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout) or not 0 < timeout <= 600):
-        raise KelmoError(code, 'Executor timeout must be between 0 and 600 seconds.')
+# The configured timeout's ceiling, and the ceiling of one call that carries a batch of notes: a minute below the
+# editor's consulting lease, which is renewed before each call and must outlast it.
+TIMEOUT_CEILING = 600
+BATCH_TIMEOUT_CEILING = 840
+
+
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def validate_timeout(timeout, code='E_EXECUTOR', ceiling=TIMEOUT_CEILING):
+    if not _finite(timeout) or not 0 < timeout <= ceiling:
+        raise KelmoError(code, f'Executor timeout must be between 0 and {ceiling} seconds.')
     return timeout
 
 
 def validate_config(config):
-    allowed = {'argv', 'timeout_seconds', 'max_attempts', 'poll_seconds'}
+    allowed = {'argv', 'timeout_seconds', 'batch_note_seconds', 'max_attempts', 'poll_seconds'}
     if not isinstance(config, dict) or not set(config) <= allowed:
         raise KelmoError('E_CONFIG', 'Executor configuration must be an object with supported fields.')
     argv = validate_argv(config.get('argv'), 'E_CONFIG', optional=True)
@@ -80,12 +89,14 @@ def validate_config(config):
     attempts = config.get('max_attempts', 3)
     interval = config.get('poll_seconds', 2)
     validate_timeout(timeout, 'E_CONFIG')
+    note_seconds = config.get('batch_note_seconds', 0)
+    if not _finite(note_seconds) or not 0 <= note_seconds <= 120:
+        raise KelmoError('E_CONFIG', 'batch_note_seconds must be between 0 and 120 seconds.')
     if type(attempts) is not int or not 1 <= attempts <= 10:
         raise KelmoError('E_CONFIG', 'Maximum attempts must be between 1 and 10.')
-    if (isinstance(interval, bool) or not isinstance(interval, (int, float))
-            or not math.isfinite(interval) or not 0.1 <= interval <= 60):
+    if not _finite(interval) or not 0.1 <= interval <= 60:
         raise KelmoError('E_CONFIG', 'Poll interval must be between 0.1 and 60 seconds.')
-    return {'argv': argv, 'timeout_seconds': timeout,
+    return {'argv': argv, 'timeout_seconds': timeout, 'batch_note_seconds': note_seconds,
             'max_attempts': attempts, 'poll_seconds': interval}
 
 
@@ -119,9 +130,8 @@ def execute(argv, payload, *, timeout=120, raw_output=False, termination_grace=0
 
 def _execute(argv, payload, *, timeout, raw_output, termination_grace, json_on_failure):
     validate_argv(argv)
-    validate_timeout(timeout)
-    if (isinstance(termination_grace, bool) or not isinstance(termination_grace, (int, float))
-            or not math.isfinite(termination_grace) or not 0 <= termination_grace <= 1):
+    validate_timeout(timeout, ceiling=BATCH_TIMEOUT_CEILING)
+    if not _finite(termination_grace) or not 0 <= termination_grace <= 1:
         raise KelmoError('E_EXECUTOR', 'Executor termination grace is invalid.')
     from . import stopping
     stopping.check()

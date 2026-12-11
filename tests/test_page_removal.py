@@ -135,6 +135,15 @@ def test_an_empty_feature_page_passes_the_ownership_guard_only_by_the_exact_tran
         engine.validate_registry(again)
 
 
+def test_a_page_of_the_controller_enrollment_is_not_removed(world, monkeypatch):
+    """Its removal would leave the enrollment naming a page that is gone."""
+    assert 'refused' not in world.service.remove_pages([REVIEW])
+    subject = world.registry()['pages'][REVIEW]['page_id']
+    monkeypatch.setattr(world.service, '_enrolled_subjects', lambda: {subject: 'feature'})
+    [refused] = world.service.remove_pages([REVIEW])['refused']
+    assert refused['target'] == REVIEW and 'enrolled feature' in refused['message']
+
+
 def test_the_service_applies_only_the_plan_that_was_reviewed(world):
     from kelmo.errors import KelmoError
     from kelmo.wiki import engine
@@ -244,6 +253,57 @@ def test_the_cli_previews_then_removes(world, capsys):
                  plan['plan_sha256'], '--json']) == 0
     assert json.loads(capsys.readouterr().out)['result']['applied'] is True
     assert not (world.service.config.wiki / DRAFT).exists()
+
+
+def test_the_removed_text_is_archived_first_and_a_shared_client_may_apply_that(world, monkeypatch):
+    from kelmo.errors import KelmoError
+    from kelmo.server import ClientSession, ServerProfile
+    from kelmo.wiki import engine
+    wiki = world.service.config.wiki
+    text = (wiki / DRAFT).read_text()
+    plan = world.service.remove_pages([DRAFT, REVIEW], archive_text=True)
+    assert plan['accepted_loss'] == [] and plan['apply_on_server_host'] is False
+    assert '--archive-text' in plan['apply_command']
+    with pytest.raises(KelmoError):
+        world.service.remove_pages([DRAFT], archive_text=True, accept_text_loss=True)
+    profile = ServerProfile(world.bindings, world.contexts(), {}, {}, False, 'in-process')
+    body = {'targets': [DRAFT, REVIEW], 'archive_text': True, 'plan_sha256': plan['plan_sha256']}
+    with ClientSession(world.root, profile, 'requester') as session:
+        def cut(*args, **kwargs):
+            raise KelmoError('E_IO', 'synthetic cut after the text was archived')
+        with monkeypatch.context() as patched:
+            patched.setattr(engine, 'remove_pages', cut)
+            with pytest.raises(KelmoError, match='synthetic cut'):
+                session._dispatch('remove', body, 'remove-1')
+        assert (wiki / DRAFT).is_file()
+        written = session._dispatch('remove', body, 'remove-2')
+        assert written['ok'], written
+    # The empty page had no text to keep; the retry archived nothing twice.
+    [(target, archive_id)] = written['result']['archived'].items()
+    assert target == DRAFT and not (wiki / DRAFT).exists() and not (wiki / REVIEW).exists()
+    record = world.service.show(archive_id)
+    assert record['content'].endswith('# Removed from the wiki: ' + DRAFT + '\n\n' + text)
+    assert record['project'] == 'app' and 'archived)' in engine.git(world.root, 'log', '-1', '--format=%B')
+    noted = [row for row in world.service.list(limit=100)['items'] if 'Removed from the wiki' in row['content']]
+    assert len(noted) == 1
+
+
+def test_the_header_a_registered_page_came_with_is_archived_with_its_text(world):
+    from kelmo.wiki import engine
+    path = world.service.config.wiki / REVIEW
+    path.write_text('---\ntitle: Old review\ntags: [exports]\n---\nKept by hand.\n')
+    item = {'kind': 'page', 'text_bytes': 13}
+    note = engine.removal_notes(world.root, {'items': {REVIEW: item}})[REVIEW]
+    assert note.endswith('\n\n---\ntitle: Old review\ntags: [exports]\n---\nKept by hand.')
+
+
+def test_a_file_the_archive_cannot_keep_as_text_is_refused(world):
+    from kelmo.wiki import engine
+    path = world.service.config.wiki / DRAFT
+    path.write_bytes(b'\xff\xfe not text')
+    engine.git(world.root, 'commit', '-qam', 'binary')
+    [refused] = world.service.remove_pages([DRAFT], archive_text=True)['refused']
+    assert 'not UTF-8' in refused['message']
 
 
 def test_a_shared_client_applies_only_a_plan_without_loss_and_only_as_requester(world):

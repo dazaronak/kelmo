@@ -87,6 +87,7 @@ Replay class: `read` is sent again once after a core restart, `keyed` once under
 | `embed.describe` | count | read | read | - |
 | `embed.embed` | query, passage | read | read | `purpose`, `texts`, `timeout`? |
 | `state.ack` | hook | write | never | `token` |
+| `state.cancel` | write | write | keyed | `operation_ids`, `reason` |
 | `state.capture` | write | write | keyed | `content`, `filename`, `promote`?, `role`?, `supersedes`? |
 | `state.cli` | handler | write | never | `argv`, `sources`?, `stdin`? |
 | `state.client_request` | handler, read, write | write | keyed | `request` |
@@ -115,8 +116,8 @@ Replay class: `read` is sent again once after a core restart, `keyed` once under
 | `state.reconcile` | write | write | never | `target`, `text` |
 | `state.register` | write | write | keyed | `kind`?, `summary`?, `targets` |
 | `state.register_preview` | read | read | read | `kind`?, `summary`?, `targets` |
-| `state.remove` | write | write | keyed | `accept_dangling_links`?, `accept_text_loss`?, `plan_sha256`, `targets` |
-| `state.remove_preview` | read | read | read | `accept_dangling_links`?, `accept_text_loss`?, `targets` |
+| `state.remove` | write | write | keyed | `accept_dangling_links`?, `accept_text_loss`?, `archive_text`?, `plan_sha256`, `targets` |
+| `state.remove_preview` | read | read | read | `accept_dangling_links`?, `accept_text_loss`?, `archive_text`?, `targets` |
 | `state.retry` | write | write | keyed | `operation_id` |
 | `state.scheduler_status` | admin | read | read | - |
 | `state.search` | read | read | read | `limit`?, `project`?, `query`, `since`?, `tags`?, `until`? |

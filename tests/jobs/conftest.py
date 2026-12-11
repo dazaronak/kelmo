@@ -33,3 +33,9 @@ def no_executor_group_directory(monkeypatch):
     """A state core points the executor group directory at its own vault. The module value is restored
     after each test, so one vault's directory never leaks into another test."""
     monkeypatch.setattr('kelmo.daemon.executor_groups', None)
+
+
+@pytest.fixture(autouse=True)
+def no_session_pass(monkeypatch):
+    """The daily pass over the session stores starts in no schedule test that did not ask for it."""
+    monkeypatch.setattr('kelmo.core.jobs.SESSIONS_FIRST_SECONDS', float('inf'))

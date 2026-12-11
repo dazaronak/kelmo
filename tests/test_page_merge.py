@@ -1,7 +1,7 @@
 """Merge of pages: the calling session writes the merged facts, Kelmo checks that each is accounted for."""
 import pytest
 
-from test_editor_scoping import DRAFT, FEATURE, HUB, NOTES, OTHER, REVIEW, build_world
+from test_editor_scoping import DRAFT, FEATURE, HUB, NOTES, OTHER, REVIEW, Scripted, build_world, proposal
 
 
 @pytest.fixture
@@ -58,6 +58,36 @@ def test_a_merge_lists_the_facts_then_publishes_the_session_text_and_the_source_
                                       plan_sha256=plan['plan_sha256'])
     assert again == {'applied': True, 'already_applied': True, 'commit': applied['commit'],
                      'plan_sha256': plan['plan_sha256']}
+
+
+def explained(world, target, narrative_id, fact_key):
+    """A narrative on `target` that depends on one fact."""
+    source, _ = world.archive('Why ' + fact_key + '.', key=narrative_id)
+    narrative = dict(narrative_id=narrative_id, target=target, text='The archive froze after the audit.',
+                     expected_revision=None, depends_on={'facts': [fact_key], 'actions': []})
+    assert world.edit(source, Scripted(proposal(narratives=[narrative])), key=narrative_id,
+                      selected=(target,)).outcome == 'published'
+    return world.registry()['narratives'][narrative_id]
+
+
+def test_the_narratives_of_a_source_go_to_the_kept_page(world):
+    before = explained(world, OTHER, 'app.archive-why', 'app.archive')
+    explained(world, NOTES, 'app.notes-why', 'app.notes-scope')
+    removal = world.service.remove_pages([OTHER])
+    assert 'refused' in removal
+    listing = world.service.merge_pages([OTHER], NOTES)
+    assert listing['narratives'] == {'app.archive-why': {
+        'text': before['text'], 'state': 'current', 'revision': before['revision']}}
+    plan = world.service.merge_pages([OTHER], NOTES, merge_file=merge_file())
+    assert 'refused' not in plan, plan
+    world.service.merge_pages([OTHER], NOTES, merge_file=merge_file(), apply=True, plan_sha256=plan['plan_sha256'])
+    after = world.registry()
+    kept = after['narratives']['app.archive-why']
+    assert kept['page_id'] == after['pages'][NOTES]['page_id'] and OTHER not in after['pages']
+    assert (kept['text'], kept['evidence_refs']) == (before['text'], before['evidence_refs'])
+    assert kept['state'] == 'stale', 'the fact it explains was folded, so the page shows it as a past explanation'
+    page = (world.service.config.wiki / NOTES).read_text()
+    assert page.count('The archive froze after the audit.') == 2
 
 
 def test_every_fact_of_a_source_is_accounted_for_exactly_once(world):

@@ -438,3 +438,16 @@ def test_review_action_publishes_through_stateapi_on_its_topic_page(world):
     page = world.service.knowledge_api.page(TOPIC_PAGE, receipt.generation).content
     assert b'Review [a:review-one]: completed. Subject: design-review; kind: review' in page
     assert world.action('review-one')['kind'] == 'review'
+
+
+def test_a_wiki_is_rendered_from_one_pass_over_the_registry(tmp_path, monkeypatch):
+    """Every page of a render shares one index, and each is the page it renders to on its own."""
+    from kelmo.wiki import engine, pages
+    registry = shared_feature()
+    built = []
+    real = pages.RenderIndex
+    monkeypatch.setattr(pages, 'RenderIndex', lambda value: built.append(1) or real(value))
+    rendered = engine.render_v3(tmp_path, registry, tmp_path)
+    assert len(built) == 1 and len(rendered) == len(registry['pages'])
+    assert all(text == pages.render_v3_page(path.relative_to(tmp_path.resolve()).as_posix(), None, registry)
+               for path, text in rendered.items())

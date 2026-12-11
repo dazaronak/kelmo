@@ -449,7 +449,7 @@ def _snapshot_stored(checksum, hashes, bases, files):
     session_snapshot_storage) is its base's prefix followed by its own file, so its file never hashes to
     its identity: it needs that file and a base chain ending at a whole snapshot. The copied bytes are
     already checked against the manifest, and sessions.read_snapshot verifies each assembled snapshot
-    when it is read.
+    when it is read. A compressed file never hashes to its identity either, so it only has to be there.
     """
     seen = set()
     while True:
@@ -458,10 +458,11 @@ def _snapshot_stored(checksum, hashes, bases, files):
             return False
         seen.add(checksum)
         entry = files.get(f'transcripts/{checksum}.jsonl')
-        if entry is None:
+        packed = f'transcripts/{checksum}.jsonl.gz' in files
+        if entry is None and not packed:
             return False
         if checksum not in bases:
-            return entry.startswith(checksum + ':')
+            return packed or entry.startswith(checksum + ':')
         checksum = bases[checksum]
 
 

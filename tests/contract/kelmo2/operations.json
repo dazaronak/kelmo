@@ -894,6 +894,28 @@
   {
     "access": "write",
     "arguments": {
+      "operation_ids": {
+        "required": true,
+        "types": [
+          "array"
+        ]
+      },
+      "reason": {
+        "required": true,
+        "types": [
+          "string"
+        ]
+      }
+    },
+    "lanes": [
+      "write"
+    ],
+    "name": "state.cancel",
+    "replay": "keyed"
+  },
+  {
+    "access": "write",
+    "arguments": {
       "content": {
         "required": true,
         "types": [
@@ -1588,6 +1610,12 @@
           "boolean"
         ]
       },
+      "archive_text": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
       "plan_sha256": {
         "required": true,
         "types": [
@@ -1617,6 +1645,12 @@
         ]
       },
       "accept_text_loss": {
+        "required": false,
+        "types": [
+          "boolean"
+        ]
+      },
+      "archive_text": {
         "required": false,
         "types": [
           "boolean"

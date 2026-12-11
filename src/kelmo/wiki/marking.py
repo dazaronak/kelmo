@@ -1,4 +1,4 @@
-"""`kelmo mark`: page status, page priority and fact links changed by command, without a model.
+"""`kelmo mark`: page status, page priority, a fact's page and its links changed by command, without a model.
 
 The plan names every fact and page change with the revision it expects, cut into chunks the editor accepts
 in one declared proposal. Facts the editor would refuse are skipped and listed, never half-changed.
@@ -24,7 +24,7 @@ def unlinked(text, spans):
     return ''.join(parts) + text[last:]
 
 
-def mark_plan(vault, wiki_root, *, targets=(), facts=(), status=None, priority=None, unlink=(), reason='',
+def mark_plan(vault, wiki_root, *, targets=(), facts=(), status=None, to=None, priority=None, unlink=(), reason='',
               waiting=()):
     """The reviewed plan of one `kelmo mark` call, or its refusals; nothing is written."""
     from ..editor import _guarded
@@ -46,20 +46,22 @@ def mark_plan(vault, wiki_root, *, targets=(), facts=(), status=None, priority=N
             return registered[target]
         return None
 
-    def want(key, fact, new_status, text=None):
-        text = fact['text'] if text is None else text
-        if new_status == fact['status'] and text == fact['text']:
+    def want(key, fact, new_status, text=None, target=None):
+        text, target = fact['text'] if text is None else text, target or fact['target']
+        if new_status == fact['status'] and text == fact['text'] and target == fact['target']:
             return
         if _guarded(fact, person):
             skipped.append(f'Fact {key} is a protected rule or a person fact; change it with a rule-change note.')
         elif fact.get('evidence_resolution') != 'exact':
             skipped.append(f'Fact {key} has unresolved evidence; change it with a note.')
-        elif (new_status != fact['status'] and new_status in engine.OPEN_STATUSES
-              and registered.get(fact['target'], {}).get('kind') != 'work'):
-            refused.append(f'Fact {key} is on {fact["target"]}, not a work page; it cannot be {new_status}.')
+        elif ((new_status != fact['status'] or target != fact['target']) and new_status in engine.OPEN_STATUSES
+              and registered.get(target, {}).get('kind') != 'work'):
+            refused.append(f'Page {target} is not a work page; fact {key} cannot be {new_status} there.')
         else:
-            wanted[key] = {'fact_key': key, 'target': fact['target'], 'text': text, 'status': new_status,
-                           'expected_revision': fact['revision'], 'replaces': [], 'previous_status': fact['status']}
+            wanted[key] = {'fact_key': key, 'target': target, 'text': text, 'status': new_status,
+                           'expected_revision': fact['revision'], 'replaces': [], 'previous_status': fact['status'],
+                           'previous_archive_id': fact['ark_id'],
+                           **({'previous_target': fact['target']} if target != fact['target'] else {})}
 
     for target in targets:
         entry = page_of(target)
@@ -78,12 +80,25 @@ def mark_plan(vault, wiki_root, *, targets=(), facts=(), status=None, priority=N
             else:
                 page_changes.append({'target': target, 'expected_revision': entry['revision'],
                                      'priority': value, 'previous_priority': entry['priority']})
+    if to is not None and page_of(to) is not None and to in person:
+        refused.append(f'Page {to} is a person page; a fact reaches it only through a rule-change note.')
     for key in facts:
         fact = known.get(key)
         if fact is None:
             refused.append(f'Fact {key} is not registered.')
         elif page_of(fact['target']) is not None:
-            want(key, fact, status)
+            want(key, fact, status or fact['status'], target=to)
+    moved = [key for key, item in wanted.items() if 'previous_target' in item and '[[' in item['text']]
+    if moved:
+        index = links.LinkIndex(links.snapshot(wiki_root))
+        for key in moved:
+            try:
+                names = links.links_not_kept(index, known[key]['text'], known[key]['target'], to)
+            except ValueError as error:
+                refused.append(f'Links cannot be resolved: {error}')
+                break
+            refused += [f'Fact {key}: [[{name}]] would not reach its page from {to}; give the link its full path first.'
+                        for name in names]
     blocked, ready, dangling = {}, [], {}
     if unlink:
         for path in unlink:

@@ -1,6 +1,7 @@
 """The whole-vault backup: verified snapshot, retention, restore drill and its age in doctor."""
 import json
 import sqlite3
+import time
 
 import pytest
 
@@ -44,7 +45,10 @@ def test_backup_restores_into_fresh_roots_with_every_source(tmp_path, cutover_va
             == snap.sqlite_digest(config.state / 'telemetry.sqlite3'))
 
 
-def test_a_backup_with_delta_session_snapshots_restores(tmp_path, cutover_vault):  # noqa: F811
+@pytest.mark.parametrize('compressed', [False, True])
+def test_a_backup_with_delta_session_snapshots_restores(tmp_path, cutover_vault, compressed):  # noqa: F811
+    from contextlib import nullcontext
+    from kelmo import session_storage
     from kelmo.sessions import Sessions
     control = cutover_vault['ctl_path']
     config = Config.load(control)
@@ -64,6 +68,9 @@ def test_a_backup_with_delta_session_snapshots_restores(tmp_path, cutover_vault)
                                              (delta,)).fetchone()[0]
     finally:
         sessions.close()
+    if compressed:
+        report = session_storage.tidy(config, step=nullcontext, clock=lambda: time.time() + 86400)
+        assert report['compressed'] == 2 and report['failed'] == 0
 
     result = snap.backup(control, tmp_path / 'backups')
     plan = json.loads((tmp_path / 'backups' / result['path'].rsplit('/', 1)[1] / snap.RESTORE_PLAN).read_text())
@@ -85,6 +92,9 @@ def test_a_session_snapshot_needs_its_file_and_a_base_chain_to_a_whole_file():
     assert not snap._snapshot_stored(delta, hashes, {delta: other}, files), 'its base is not a snapshot'
     assert not snap._snapshot_stored(delta, hashes, {delta: whole, whole: delta}, files), 'a cycle'
     assert not snap._snapshot_stored(whole, hashes, {}, {}), 'no file at all'
+    packed = {name + '.gz': entry for name, entry in files.items()}
+    assert snap._snapshot_stored(delta, hashes, {delta: whole}, packed)
+    assert not snap._snapshot_stored(delta, hashes, {delta: other}, packed)
 
 
 def test_retention_keeps_the_newest_and_doctor_reports_the_age(tmp_path, cutover_vault):  # noqa: F811
